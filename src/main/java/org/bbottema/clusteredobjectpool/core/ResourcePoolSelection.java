@@ -28,6 +28,11 @@ public final class ResourcePoolSelection<PoolKey, T> {
 		this.claimTimeout = claimTimeout;
 	}
 
+	/** Can this original registration take a claim now? Another caller can take the place before you claim it. */
+	public boolean hasCapacity() {
+		return pool.hasCapacity();
+	}
+
 	/** Returns the original key, without initializing the pool or allocating a resource. */
 	public PoolKey getPoolKey() {
 		return pool.getPoolKey();

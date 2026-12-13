@@ -5,6 +5,7 @@ import org.bbottema.clusteredobjectpool.core.api.LoadBalancingStrategy;
 import org.bbottema.clusteredobjectpool.core.api.ResourceKey;
 import org.bbottema.clusteredobjectpool.util.CompositeFuturesAsFutureTask;
 import org.bbottema.genericobjectpool.AllocationContext;
+import org.bbottema.genericobjectpool.CapacitySubscription;
 import org.bbottema.genericobjectpool.ClaimOptions;
 import org.bbottema.genericobjectpool.ExpirationPolicy;
 import org.bbottema.genericobjectpool.GenericObjectPool;
@@ -129,11 +130,57 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 		}
 	}
 
-	/** Selects one pool using the configured strategy, then applies the legacy configured wait timeout. No failover is added. */
+	/** Can any member reuse or allocate an object? This neither claims an object nor advances load balancing. */
+	public boolean hasCapacity(final ClusterKey key) {
+		return hasCapacity(key, pool -> true);
+	}
+
+	/** Checks only eligible members, for example those serving the caller's region. */
+	public boolean hasCapacity(final ClusterKey key, @NotNull final Predicate<PoolKey> eligible) {
+		final ResourcePools<PoolKey, T> cluster = findCluster(key);
+		return cluster != null && cluster.hasCapacity(eligible);
+	}
+
+	/**
+	 * Wake a producer when a member gains capacity or the cluster membership changes. Recheck capacity after
+	 * subscribing and whenever signalled. Keep the listener brief and close the subscription before removing
+	 * the cluster. An invocation already in progress may finish after close.
+	 */
+	@NotNull
+	public CapacitySubscription onCapacityChange(final ClusterKey key, @NotNull final Runnable listener) {
+		final ResourcePools<PoolKey, T> cluster = findCluster(key);
+		if (cluster == null) {
+			throw new IllegalStateException("Register the cluster before observing its capacity");
+		}
+		return cluster.subscribe(requireNonNull(listener, "listener"));
+	}
+
+	/** Waits for any member with room, keeping the legacy allocator's untimed preparation contract. */
 	@Nullable
 	public PoolableObject<T> claimResourceFromCluster(final ClusterKey key) throws InterruptedException {
-		final ResourcePool<PoolKey, T> selected = findOrCreateCluster(key, null).cycle(getLoadBalancingStrategy(key), null);
-		return selected.claim(getClusterConfig(key).getClaimTimeout());
+		final ResourcePools<PoolKey, T> cluster = findOrCreateCluster(key, null);
+		final Timeout timeout = getClusterConfig(key).getClaimTimeout();
+		if (timeout.getDuration() <= 0) {
+			return cluster.claimImmediately(getLoadBalancingStrategy(key));
+		}
+		final AllocationContext wait = ClaimOptions.withoutTimeout().start().limitedTo(timeout);
+		return claimAvailable(key, cluster, wait, true);
+	}
+
+	private PoolableObject<T> claimAvailable(final ClusterKey key, final ResourcePools<PoolKey, T> cluster,
+			final AllocationContext budget, final boolean legacy) throws InterruptedException {
+		while (ClaimBudget.active(budget)) {
+			final ResourcePool<PoolKey, T> selected = cluster.cycle(getLoadBalancingStrategy(key), budget);
+			if (selected == null || !ClaimBudget.active(budget)) {
+				return null;
+			}
+			// A competing borrower may have won since selection. Only a combined claim may reconsider.
+			final PoolableObject<T> object = selected.claimIfAvailable(legacy ? null : budget.limitedTo(getClusterConfig(key).getClaimTimeout()));
+			if (object != null) {
+				return object;
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -181,6 +228,17 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	@Nullable
 	public List<ResourcePoolSelection<PoolKey, T>> selectPoolCandidates(final ClusterKey key, @NotNull final ClaimOptions options)
 			throws InterruptedException {
+		return selectPoolCandidates(key, options, pool -> true);
+	}
+
+	/**
+	 * Choose the first candidate from eligible members with room. If no member qualifies, return the captured
+	 * registrations without advancing the strategy so the caller can account for the skipped members.
+	 * The eligibility test runs during selection and must be fast and side-effect free.
+	 */
+	@Nullable
+	public List<ResourcePoolSelection<PoolKey, T>> selectPoolCandidates(final ClusterKey key, @NotNull final ClaimOptions options,
+			@NotNull final Predicate<PoolKey> eligible) throws InterruptedException {
 		final AllocationContext context = startClaim(key, options);
 		if (context == null) {
 			return null;
@@ -192,7 +250,7 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 		if (cluster == null) {
 			throw new IllegalStateException("Register a pool before selecting from this cluster");
 		}
-		final List<ResourcePool<PoolKey, T>> candidates = cluster.candidates(getLoadBalancingStrategy(key), context);
+		final List<ResourcePool<PoolKey, T>> candidates = cluster.candidates(getLoadBalancingStrategy(key), context, eligible);
 		if (candidates == null || !ClaimBudget.active(context)) {
 			return null;
 		}
@@ -250,8 +308,7 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 		if (cluster == null) {
 			return null;
 		}
-		final ResourcePool<PoolKey, T> selected = cluster.cycle(getLoadBalancingStrategy(key), context);
-		return selected == null || !ClaimBudget.active(context) ? null : selected.claim(context);
+		return claimAvailable(key, cluster, context, false);
 	}
 
 	/**
