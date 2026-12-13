@@ -3,6 +3,15 @@ https://github.com/bbottema/clustered-object-pool
 
 RELEASE NOTES clustered-object-pool
 
+v5.0.0 (13 December 2026)
+
+- #35: Load-balance among members with room. When every pool is full, wait across the cluster within the original timeout.
+- #36: Inspect capacity or subscribe to changes. Custom strategies receive available members and can also inspect full membership through cycleAvailable.
+- In 5.0, custom strategies can receive only the members with room. Use cycleAvailable to consult full membership.
+  Cluster-wide selection can itself wait when every eligible member is full. Addressed and pinned claims retain their destination.
+- Uses Generic Object Pool 2.7.0 for capacity notifications and immediate claims. Both pools retain Java 8 and their automatic module names.
+
+
 v4.4.0 (15 October 2026)
 
 - #32: Allow long-lived registries to forget fully retired clusters and their settings with removeEmptyCluster(...).

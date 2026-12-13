@@ -1,6 +1,6 @@
 [![APACHE v2 License](https://img.shields.io/badge/license-apachev2-blue.svg?style=flat)](LICENSE-2.0.txt) 
 [![Latest Release](https://img.shields.io/maven-central/v/com.github.bbottema/clustered-object-pool.svg?style=flat)](http://search.maven.org/#search%7Cgav%7C1%7Cg%3A%22com.github.bbottema%22%20AND%20a%3A%22clustered-object-pool%22) 
-[![Javadocs](https://img.shields.io/badge/javadoc-4.4.0-brightgreen.svg?color=brightgreen)](https://www.javadoc.io/doc/com.github.bbottema/clustered-object-pool)
+[![Javadocs](https://img.shields.io/badge/javadoc-5.0.0-brightgreen.svg?color=brightgreen)](https://www.javadoc.io/doc/com.github.bbottema/clustered-object-pool)
 [![Codacy](https://img.shields.io/codacy/grade/7a0dc698534d4c9eb459709f7c3fbfe5.svg?style=flat)](https://www.codacy.com/app/b-bottema/clustered-object-pool)
 
 # clustered-object-pool
@@ -16,7 +16,7 @@ Maven Dependency Setup
 <dependency>
 	<groupId>com.github.bbottema</groupId>
 	<artifactId>clustered-object-pool</artifactId>
-	<version>4.4.0</version>
+	<version>5.0.0</version>
 </dependency>
 ```
 
@@ -24,6 +24,12 @@ For JPMS applications, the published JAR declares the stable automatic module na
 `org.bbottema.clusteredobjectpool`.
 
 ## Release Notes
+
+5.0.0 (13 December 2026)
+
+- [#35](https://github.com/bbottema/clustered-object-pool/issues/35) makes cluster-wide selection and claims prefer pools with room. If all eligible pools are full, they wait for any of those pools within the configured budget. Claims addressed to a pool and selections already returned retain their destination.
+- [#36](https://github.com/bbottema/clustered-object-pool/issues/36) adds capacity checks and subscriptions for dispatchers. See [Choosing among pools with room](#choosing-among-pools-with-room) for an example and upgrade guidance for custom balancers.
+- Uses [Generic Object Pool 2.7.0](https://github.com/bbottema/generic-object-pool/releases/tag/2.7.0). Both pools retain Java 8 and their automatic module names.
 
 4.4.0 (15 October 2026)
 
@@ -248,24 +254,64 @@ ClusterConfig<UUID, Session, Transport> clusterConfig = ClusterConfig.<UUID, Ses
 ```
 
 The following balancing strategies are provided by default:
-- RoundRobinCyclingStrategy
+- RoundRobinLoadBalancing
 - RandomAccessLoadBalancing
 
-You can create your own load balancer as well. For example to define a load balancer that routes 50% of the traffic to server A and the other 50% to the rest of the servers, here's one way 
-to implement this:
+#### Choosing among pools with room
+
+If A is full while B has twenty places free, a cluster claim can go to B straight away. When every pool is full,
+the caller waits for any member to make room. Rechecking uses the remaining budget. A claim addressed to A or a
+selection already returned for A stays with A, even if a replacement later registers the same key.
 
 ```java
-// load balancer that routes 50% of the traffic to the primary (first) server
-public class PrimaryServerLoadBalancing<T> implements LoadBalancingStrategy<T, List<T>> {
-	
-	public List<T> createCollectionForCycling() { return new ArrayList<>(); }
-	
-	public T cycle(@NotNull List<T> items) {
-		final Random rng = ThreadLocalRandom.current();
-		items.get((rng.nextInt(100) < 50) ? 0 : 1 + rng.nextInt(items.size() - 1));
-	}
+try (CapacitySubscription changes = clusters.onCapacityChange("orders", dispatcher::wakeUp)) {
+    if (clusters.hasCapacity("orders")) {
+        dispatcher.wakeUp();
+    }
+    dispatcher.runUntilStopped();
 }
 ```
+
+Your dispatcher can recheck on wake-up. A check leaves the balancing position untouched and reserves nothing.
+Close the subscription before removing a cluster.
+
+**Upgrading from 4.x.** The collection supplied to `cycle` can contain just the available members, even a single
+member. Override `cycleAvailable` to consult full membership if your strategy gives a member a particular role.
+If you call `selectPoolFromCluster` or `selectPoolCandidates` before preparing destination-specific work, allow
+selection itself to wait for capacity and handle a timeout.
+
+For example, give the primary half the traffic when it has room and divide the rest among the peers.
+When the primary is busy, choose uniformly among the available peers.
+
+```java
+public final class PrimaryServerLoadBalancing<T> implements LoadBalancingStrategy<T, List<T>> {
+    public List<T> createCollectionForCycling() {
+        return new ArrayList<>();
+    }
+
+    public T cycle(List<T> items) {
+        return items.get(ThreadLocalRandom.current().nextInt(items.size()));
+    }
+
+    public T cycleAvailable(List<T> members, List<T> available) {
+        T primary = members.get(0);
+        if (!available.contains(primary)) {
+            return cycle(available);
+        }
+        if (available.size() == 1 || ThreadLocalRandom.current().nextBoolean()) {
+            return primary;
+        }
+        List<T> peers = new ArrayList<>(available);
+        peers.remove(primary);
+        return cycle(peers);
+    }
+}
+```
+
+The example preserves registration order. A strategy that rotates its list should track primary identity independently.
+Use `selectPoolCandidates(key, options, eligible)` to choose the first candidate from eligible members. The returned list
+also preserves other registrations for caller-owned recovery. If none qualify, inspect that list before deciding what
+to do. See [#35](https://github.com/bbottema/clustered-object-pool/issues/35) and [#36](https://github.com/bbottema/clustered-object-pool/issues/36).
 
 ## Shutting down
 
@@ -309,7 +355,8 @@ if (resource == null) {
 // Use, release or invalidate resource as before.
 ```
 
-Register the pools first. Selection uses the existing load balancer but does not initialize a pool or allocate a resource.
+Register the pools first. Selection uses the load balancer to choose a pool with room. It can wait if they are all
+full. Selection itself allocates no resources.
 Check for `null` on timeout, as with ordinary clustered claims. Addressed selection is available through `selectPool(key, claimOptions)`.
 The selection stays bound to that registration: shutting it down makes later claims fail, even if its key is registered again.
 
@@ -322,8 +369,8 @@ It reserves no capacity, keeps no pool alive, and does not need closing. The cla
 The pool does not perform or manage your intervening work. If you are ready to borrow immediately, keep using the combined claim method.
 
 Selection and acquisition each start a timeout budget capped by the configured cluster timeout. Time spent between them is application
-work; supply the remaining application deadline when claiming if both operations must share one total deadline. Existing combined claim
-methods are unchanged. See [#29](https://github.com/bbottema/clustered-object-pool/issues/29).
+work. Supply the remaining application deadline when claiming if both operations must share one total deadline.
+The combined claim can reconsider another pool if capacity disappears between selection and acquisition. See [#29](https://github.com/bbottema/clustered-object-pool/issues/29).
 
 ## Considering another destination
 
@@ -354,11 +401,11 @@ same list. Do not automatically move on for every exception: normal waiting for 
 application deadline are different from a failed service. Once application work begins, deciding whether to repeat that
 work is also your responsibility.
 
-The returned list is immutable and contains each captured registration once. The first follows normal load balancing;
-alternatives use the same strategy without advancing the shared selection position for every possible fallback. Pools
+The returned list is immutable and contains each captured registration once. The first is chosen from the available
+members, and busy alternatives follow those with room. Ordering alternatives leaves the shared balancing position alone. Pools
 registered later do not appear in the list. Re-registering a key does not redirect an old selection to the new pool.
 
 Capturing this list neither initializes pools nor borrows resources or reserves capacity. Selections do not need closing;
 resources claimed from them still need release or invalidation. Selection and each claim have separate timeout budgets,
-so pass your remaining application budget when claiming if the complete operation has one deadline. Existing combined
-claim APIs are unchanged. These APIs are available from 4.3.0; see [#31](https://github.com/bbottema/clustered-object-pool/issues/31).
+so pass your remaining application budget when claiming if the complete operation has one deadline.
+Candidate lists were introduced in 4.3.0; see [#31](https://github.com/bbottema/clustered-object-pool/issues/31).
