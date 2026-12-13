@@ -7,7 +7,16 @@ import org.bbottema.genericobjectpool.GenericObjectPool;
 import org.bbottema.genericobjectpool.PoolableObject;
 import org.bbottema.genericobjectpool.util.Timeout;
 
+import org.bbottema.genericobjectpool.CapacitySubscription;
+import org.bbottema.genericobjectpool.CancellationRegistration;
+
+import java.util.Collections;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -28,6 +37,34 @@ final class ResourcePools<PoolKey, T> {
 	private final Map<PoolKey, ResourcePool<PoolKey, T>> pools = new LinkedHashMap<>();
 	private final Map<ResourcePool<PoolKey, T>, Future<Void>> poolsShuttingDown = new ConcurrentHashMap<>();
 	private boolean retired;
+	private final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
+	private final AtomicLong changes = new AtomicLong();
+
+	CapacitySubscription subscribe(final Runnable listener) {
+		final Runnable registration = listener::run;
+		listeners.add(registration);
+		return () -> listeners.remove(registration);
+	}
+
+	private void signalChange() {
+		changes.incrementAndGet();
+		for (final Runnable listener : listeners) {
+			try {
+				listener.run();
+			} catch (RuntimeException failure) {
+				org.slf4j.LoggerFactory.getLogger(ResourcePools.class).warn("A cluster capacity listener failed", failure);
+			}
+		}
+	}
+
+	boolean hasCapacity(final Predicate<PoolKey> eligible) {
+		for (final ResourcePool<PoolKey, T> pool : snapshot()) {
+			if (pool.hasCapacity() && eligible.test(pool.getPoolKey())) {
+				return true;
+			}
+		}
+		return false;
+	}
 
 	ResourcePools(final Collection<ResourcePool<PoolKey, T>> collection) {
 		this(() -> collection, new ReentrantLock());
@@ -62,23 +99,106 @@ final class ResourcePools<PoolKey, T> {
 		}
 	}
 
+	// The legacy zero timeout forbids waiting for a place but still allows ordinary preparation.
+	PoolableObject<T> claimImmediately(
+			final LoadBalancingStrategy<ResourcePool<PoolKey, T>, Collection<ResourcePool<PoolKey, T>>> strategy) throws InterruptedException {
+		final List<ResourcePool<PoolKey, T>> choices = selectReady(strategy, null, false, key -> true);
+		return choices == null ? null : choices.get(0).claimIfAvailable(null);
+	}
+
 	ResourcePool<PoolKey, T> cycle(final LoadBalancingStrategy<ResourcePool<PoolKey, T>, Collection<ResourcePool<PoolKey, T>>> strategy,
 			final AllocationContext context) throws InterruptedException {
+		final List<ResourcePool<PoolKey, T>> result = select(strategy, context, false, key -> true);
+		return result == null ? null : result.get(0);
+	}
+
+	private List<ResourcePool<PoolKey, T>> select(
+			final LoadBalancingStrategy<ResourcePool<PoolKey, T>, Collection<ResourcePool<PoolKey, T>>> strategy,
+			final AllocationContext context, final boolean includeAlternatives, final Predicate<PoolKey> eligible) throws InterruptedException {
+		while (ClaimBudget.active(context)) {
+			final long revision = changes.get();
+			final List<ResourcePool<PoolKey, T>> selection = selectReady(strategy, context, includeAlternatives, eligible);
+			if (selection != null || !ClaimBudget.active(context)) {
+				return selection;
+			}
+			if (!awaitAvailability(revision, context)) {
+				return null;
+			}
+		}
+		return null;
+	}
+
+	private boolean awaitAvailability(final long revision, final AllocationContext context) throws InterruptedException {
+		final Semaphore changed = new Semaphore(0);
+		// Avoid accumulating closed cancellation registrations on the outer context during a long wait.
+		final AllocationContext wait = context.limitedTo(org.bbottema.genericobjectpool.util.ForeverTimeout.WAIT_FOREVER);
+		try (CapacitySubscription ignored = subscribe(changed::release);
+			 CancellationRegistration stop = wait.onCancellation(changed::release)) {
+			// A return between inspection and subscription must also wake this caller.
+			if (changes.get() == revision) {
+				context.capacityWaitStarted();
+				final boolean signalled = changed.tryAcquire(context.getRemainingTime(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS);
+				return ClaimBudget.active(context) && signalled;
+			}
+			return ClaimBudget.active(context);
+		}
+	}
+
+	private List<ResourcePool<PoolKey, T>> selectReady(
+			final LoadBalancingStrategy<ResourcePool<PoolKey, T>, Collection<ResourcePool<PoolKey, T>>> strategy,
+			final AllocationContext context, final boolean includeAlternatives, final Predicate<PoolKey> eligible) throws InterruptedException {
 		if (!prepareSelection(context) || !ClaimBudget.acquire(selectionLock, context)) {
 			return null;
 		}
 		try {
-			if (!ClaimBudget.active(context)) {
-				return null;
-			}
 			reconcileSelection();
 			if (clusterCollection.isEmpty()) {
 				throw new IllegalStateException("Cluster contains no pools to draw from");
 			}
-			return strategy.cycle(clusterCollection);
+			final List<ResourcePool<PoolKey, T>> members = new ArrayList<>(clusterCollection);
+			final List<ResourcePool<PoolKey, T>> ready = new ArrayList<>();
+			boolean anyEligible = false;
+			for (final ResourcePool<PoolKey, T> pool : members) {
+				if (eligible.test(pool.getPoolKey())) {
+					anyEligible = true;
+					if (pool.hasCapacity()) {
+						ready.add(pool);
+					}
+				}
+			}
+			if (!anyEligible) {
+				// Let recovery policy account for every skipped registration without waiting or rotating.
+				return includeAlternatives ? members : Collections.emptyList();
+			}
+			if (ready.isEmpty() || !ClaimBudget.active(context)) {
+				return null;
+			}
+			final ResourcePool<PoolKey, T> first = chooseAvailable(strategy, members, ready);
+			return includeAlternatives ? orderCapturedCandidates(strategy, context, members, first) : Collections.singletonList(first);
 		} finally {
 			selectionLock.unlock();
 		}
+	}
+
+	private ResourcePool<PoolKey, T> chooseAvailable(
+			final LoadBalancingStrategy<ResourcePool<PoolKey, T>, Collection<ResourcePool<PoolKey, T>>> strategy,
+			final List<ResourcePool<PoolKey, T>> members, final List<ResourcePool<PoolKey, T>> ready) {
+		final boolean allReady = members.size() == ready.size();
+		final Collection<ResourcePool<PoolKey, T>> available = allReady ? clusterCollection : privateCandidateCollection(strategy, ready);
+		final ResourcePool<PoolKey, T> next = strategy.cycleAvailable(Collections.unmodifiableList(members), available);
+		if (!ready.contains(next)) {
+			throw new IllegalStateException("The load balancer must choose an available member");
+		}
+		if (!allReady) {
+			// Preserve the strategy's rotation among the available members. Busy members keep their positions.
+			reconcileRemainingCandidates(available, ready);
+			final Iterator<ResourcePool<PoolKey, T>> order = available.iterator();
+			clusterCollection.clear();
+			for (final ResourcePool<PoolKey, T> member : members) {
+				clusterCollection.add(ready.contains(member) ? order.next() : member);
+			}
+		}
+		return next;
 	}
 
 	private void reconcileSelection() {
@@ -94,29 +214,14 @@ final class ResourcePools<PoolKey, T> {
 	/** Advances the shared strategy once, then orders a private remainder while excluding every already selected registration. */
 	List<ResourcePool<PoolKey, T>> candidates(
 			final LoadBalancingStrategy<ResourcePool<PoolKey, T>, Collection<ResourcePool<PoolKey, T>>> strategy,
-			final AllocationContext context) throws InterruptedException {
-		if (!prepareSelection(context) || !ClaimBudget.acquire(selectionLock, context)) {
-			return null;
-		}
-		try {
-			if (!ClaimBudget.active(context)) {
-				return null;
-			}
-			reconcileSelection();
-			if (clusterCollection.isEmpty()) {
-				throw new IllegalStateException("Cluster contains no pools to draw from");
-			}
-			return orderCapturedCandidates(strategy, context);
-		} finally {
-			selectionLock.unlock();
-		}
+			final AllocationContext context, final Predicate<PoolKey> eligible) throws InterruptedException {
+		return select(strategy, context, true, eligible);
 	}
 
 	private List<ResourcePool<PoolKey, T>> orderCapturedCandidates(
 			final LoadBalancingStrategy<ResourcePool<PoolKey, T>, Collection<ResourcePool<PoolKey, T>>> strategy,
-			final AllocationContext context) throws InterruptedException {
-		final List<ResourcePool<PoolKey, T>> captured = new ArrayList<>(clusterCollection);
-		final ResourcePool<PoolKey, T> first = strategy.cycle(clusterCollection);
+			final AllocationContext context, final List<ResourcePool<PoolKey, T>> captured, final ResourcePool<PoolKey, T> first)
+			throws InterruptedException {
 		if (!captured.remove(first)) {
 			throw new IllegalStateException("The load-balancing strategy selected a pool outside the supplied collection");
 		}
@@ -134,6 +239,17 @@ final class ResourcePools<PoolKey, T> {
 			ordered.add(next);
 			reconcileRemainingCandidates(remaining, captured);
 		}
+		// Stable partition of the private alternatives. Busy registrations stay in the captured group.
+		final List<ResourcePool<PoolKey, T>> busy = new ArrayList<>();
+		final Iterator<ResourcePool<PoolKey, T>> alternatives = ordered.listIterator(1);
+		while (alternatives.hasNext()) {
+			final ResourcePool<PoolKey, T> candidate = alternatives.next();
+			if (!candidate.hasCapacity()) {
+				busy.add(candidate);
+				alternatives.remove();
+			}
+		}
+		ordered.addAll(busy);
 		return ordered;
 	}
 
@@ -164,6 +280,7 @@ final class ResourcePools<PoolKey, T> {
 			return null;
 		}
 		final ResourcePool<PoolKey, T> registration;
+		final boolean added;
 		try {
 			if (!ClaimBudget.active(context)) {
 				return null;
@@ -175,13 +292,15 @@ final class ResourcePools<PoolKey, T> {
 			if (existing != null && failIfExists) {
 				throw new IllegalArgumentException("Pool already exists for " + key);
 			}
-			registration = existing == null ? new ResourcePool<>(key, factory) : existing;
+			added = existing == null;
+			registration = added ? new ResourcePool<>(key, factory) : existing;
 			pools.put(key, registration);
 		} finally {
 			registryLock.unlock();
 		}
 		try {
 			registration.initialize(context);
+			registration.observeCapacity(this::signalChange);
 			return registration;
 		} finally {
 			if (registration.isRetired()) {
@@ -191,6 +310,9 @@ final class ResourcePools<PoolKey, T> {
 				} finally {
 					registryLock.unlock();
 				}
+			}
+			if (added || registration.isRetired()) {
+				signalChange();
 			}
 		}
 	}
@@ -217,6 +339,9 @@ final class ResourcePools<PoolKey, T> {
 			});
 		} finally {
 			registryLock.unlock();
+		}
+		if (!retired.isEmpty()) {
+			signalChange();
 		}
 		// Generic shutdown may wait for its own bookkeeping; never hold the cluster registry across that boundary.
 		for (final ResourcePool<PoolKey, T> pool : retired) {

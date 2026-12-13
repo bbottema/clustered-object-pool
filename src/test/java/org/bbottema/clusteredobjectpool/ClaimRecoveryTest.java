@@ -84,7 +84,8 @@ class ClaimRecoveryTest {
 			final Thread worker = thread.get();
 			if (worker != null && worker.getState() == Thread.State.TIMED_WAITING) {
 				for (StackTraceElement frame : worker.getStackTrace()) {
-					if (frame.getClassName().equals("org.bbottema.genericobjectpool.ClaimAttempt")
+					if ((frame.getClassName().equals("org.bbottema.genericobjectpool.ClaimAttempt")
+							|| frame.getClassName().equals("org.bbottema.clusteredobjectpool.core.ResourcePools"))
 							&& frame.getMethodName().equals("awaitAvailability")) {
 						return;
 					}

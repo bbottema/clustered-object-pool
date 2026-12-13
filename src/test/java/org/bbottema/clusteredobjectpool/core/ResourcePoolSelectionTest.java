@@ -36,6 +36,133 @@ class ResourcePoolSelectionTest {
 	private final AtomicReference<AllocationContext> allocationContext = new AtomicReference<>();
 
 	@Test
+	void customStrategyCanKeepItsPrimaryIdentityWhenOnlyPeersHaveCapacity() throws Exception {
+		final AtomicReference<List<String>> visible = new AtomicReference<>();
+		final ResourceClusters<String, String, String> cluster = clusters(new RoundRobinLoadBalancing<ResourcePool<String, String>>() {
+			@Override public ResourcePool<String, String> cycleAvailable(final List<ResourcePool<String, String>> members,
+					final Queue<ResourcePool<String, String>> available) {
+				visible.set(java.util.Arrays.asList(members.get(0).getPoolKey(), available.element().getPoolKey()));
+				return available.element();
+			}
+		});
+		register(cluster, "A", "B", "C");
+		final PoolableObject<String> a = cluster.claimResourceFromPool(key("A"));
+		try {
+			assertThat(cluster.selectPoolFromCluster("cluster").getPoolKey()).isEqualTo("B");
+			assertThat(visible.get()).containsExactly("A", "B");
+			assertThat(cluster.selectPoolCandidates("cluster", ClaimOptions.withoutTimeout(), "C"::equals)
+					.get(0).getPoolKey()).isEqualTo("C");
+			assertThat(visible.get()).containsExactly("A", "C");
+		} finally {
+			a.release();
+		}
+	}
+
+	@Test
+	void combinedClaimReconsidersAPoolThatLostItsPlaceDuringSelection() throws Exception {
+		final CountDownLatch choosing = new CountDownLatch(1);
+		final CountDownLatch resume = new CountDownLatch(1);
+		final ResourceClusters<String, String, String> cluster = clusters(new RoundRobinLoadBalancing<ResourcePool<String, String>>() {
+			@Override public ResourcePool<String, String> cycle(final Queue<ResourcePool<String, String>> pools) {
+				choosing.countDown();
+				await(resume);
+				return super.cycle(pools);
+			}
+		});
+		register(cluster, "A", "B");
+		final Future<PoolableObject<String>> work = workers.submit(() ->
+				cluster.claimResourceFromCluster("cluster", ClaimOptions.withTimeout(4, SECONDS)));
+		await(choosing);
+		final PoolableObject<String> a = cluster.claimResourceFromPool(key("A"));
+		try {
+			resume.countDown();
+			final PoolableObject<String> result = work.get(2, SECONDS);
+			assertThat(result.getAllocatedObject()).isEqualTo("B");
+			result.release();
+		} finally {
+			a.release();
+		}
+	}
+
+	@Test
+	void waitingHookRunsOnlyAfterTheLastPlaceIsTaken() throws Exception {
+		final ResourceClusters<String, String, String> cluster = clusters(strategy());
+		register(cluster, "A", "B");
+		final CountDownLatch waiting = new CountDownLatch(1);
+		final ClaimOptions options = ClaimOptions.withTimeout(4, SECONDS).onCapacityWait(waiting::countDown);
+		final PoolableObject<String> a = cluster.claimResourceFromCluster("cluster", options);
+		final PoolableObject<String> b = cluster.claimResourceFromCluster("cluster", options);
+		try {
+			assertThat(waiting.getCount()).isOne();
+			final Future<ResourcePoolSelection<String, String>> next = workers.submit(() ->
+					cluster.selectPoolFromCluster("cluster", options));
+			assertThat(waiting.await(2, SECONDS)).isTrue();
+			b.release();
+			assertThat(next.get(2, SECONDS).getPoolKey()).isEqualTo("B");
+		} finally {
+			a.release();
+			b.release();
+		}
+	}
+
+	@Test
+	void checkingOrObservingCapacityDoesNotMoveTheCursor() throws Exception {
+		final ResourceClusters<String, String, String> cluster = clusters(strategy());
+		register(cluster, "A", "B");
+		final AtomicInteger changes = new AtomicInteger();
+		try (AutoCloseable ignored = cluster.onCapacityChange("cluster", changes::incrementAndGet)) {
+			assertThat(cluster.hasCapacity("cluster")).isTrue();
+			assertThat(cluster.hasCapacity("cluster", "B"::equals)).isTrue();
+			assertThat(allocations.get()).isZero();
+			assertThat(selections.get()).isZero();
+			final PoolableObject<String> a = cluster.claimResourceFromCluster("cluster");
+			try {
+				assertThat(a.getAllocatedObject()).isEqualTo("A");
+				assertThat(cluster.hasCapacity("cluster", "A"::equals)).isFalse();
+				assertThat(cluster.hasCapacity("cluster")).isTrue();
+			} finally {
+				a.release();
+			}
+		}
+		assertThat(changes.get()).isEqualTo(1);
+		cluster.claimResourceFromCluster("cluster").release();
+		assertThat(changes.get()).isEqualTo(1);
+	}
+
+	@Test
+	void fullMemberCannotBlockSelectionOrCombinedClaim() throws Exception {
+		final ResourceClusters<String, String, String> cluster = clusters(strategy());
+		register(cluster, "A", "B");
+		final PoolableObject<String> occupied = cluster.claimResourceFromPool(key("A"));
+		try {
+			assertThat(cluster.selectPoolFromCluster("cluster").getPoolKey()).isEqualTo("B");
+			final PoolableObject<String> next = cluster.claimResourceFromCluster("cluster", ClaimOptions.withTimeout(1, SECONDS));
+			assertThat(next.getAllocatedObject()).isEqualTo("B");
+			next.release();
+		} finally {
+			occupied.release();
+		}
+	}
+
+	@Test
+	void releaseOfAnyFullMemberWakesAnUnpinnedClaim() throws Exception {
+		final ResourceClusters<String, String, String> cluster = clusters(strategy());
+		register(cluster, "A", "B");
+		final PoolableObject<String> a = cluster.claimResourceFromPool(key("A"));
+		final PoolableObject<String> b = cluster.claimResourceFromPool(key("B"));
+		try {
+			final Future<PoolableObject<String>> waiting = workers.submit(
+					() -> cluster.claimResourceFromCluster("cluster", ClaimOptions.withTimeout(1, SECONDS)));
+			b.release();
+			final PoolableObject<String> claimed = waiting.get(3, SECONDS);
+			assertThat(claimed).isNotNull();
+			claimed.release();
+		} finally {
+			a.release();
+		}
+	}
+
+	@Test
 	void startedClaimKeepsItsIdentityAndDoesNotRestartAnExpiredBudget() throws Exception {
 		final ResourceClusters<String, String, String> clusters = clusters(strategy());
 		register(clusters, "one");

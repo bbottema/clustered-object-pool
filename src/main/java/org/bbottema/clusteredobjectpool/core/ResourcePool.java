@@ -11,6 +11,7 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import org.bbottema.genericobjectpool.CapacitySubscription;
 
 /** One shared registration: its factory runs outside registry locks, and retirement includes late initialization. */
 final class ResourcePool<PoolKey, T> {
@@ -21,6 +22,27 @@ final class ResourcePool<PoolKey, T> {
 	private volatile GenericObjectPool<T> pool;
 	private volatile boolean retired;
 	private boolean initializing;
+	private CapacitySubscription subscription;
+
+	synchronized void observeCapacity(final Runnable signal) {
+		if (!retired && pool != null && subscription == null) {
+			subscription = pool.onCapacityAvailable(signal);
+		}
+	}
+
+	boolean hasCapacity() {
+		final GenericObjectPool<T> current = pool;
+		// Selection may overlap registration. It must not join an allocator factory still running on another thread.
+		return !retired && (current == null || current.hasCapacity());
+	}
+
+	PoolableObject<T> claimIfAvailable(final AllocationContext context) throws InterruptedException {
+		final GenericObjectPool<T> initialized = initialize(context);
+		if (initialized == null) {
+			return null;
+		}
+		return context == null ? initialized.claimIfAvailable() : initialized.claimIfAvailable(context);
+	}
 
 	ResourcePool(final PoolKey poolKey, final GenericObjectPool<T> pool) {
 		this(poolKey, () -> pool);
@@ -86,6 +108,10 @@ final class ResourcePool<PoolKey, T> {
 	}
 
 	synchronized Future<Void> markRetired() {
+		if (subscription != null) {
+			subscription.close();
+			subscription = null;
+		}
 		retired = true;
 		return shutdown;
 	}
