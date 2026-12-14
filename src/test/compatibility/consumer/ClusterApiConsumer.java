@@ -35,6 +35,13 @@ public final class ClusterApiConsumer {
 			}
 			selected.claim(ClaimOptions.withoutTimeout()).release();
 			selected.claimWithContext(ClaimOptions.withoutTimeout().start()).release();
+			final Runnable reconsider = clusters.eligibilitySignal("cluster");
+			reconsider.run();
+			final ResourcePoolSelection<String, String> eligible = clusters.selectPoolFromCluster(
+					"cluster", ClaimOptions.withoutTimeout(), "pool"::equals);
+			if (eligible == null || !eligible.isCurrent()) {
+				throw new AssertionError("The permitted pool should still be registered");
+			}
 		} finally {
 			clusters.shutDown().get(5, TimeUnit.SECONDS);
 		}

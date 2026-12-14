@@ -47,7 +47,9 @@ public class ClusterConfig<ClusterKey, PoolKey, T> {
     @Builder.Default
     private final int defaultCorePoolSize = 0;
     /**
-     * Global claim timeout (generic-object-pool parameter). Dictates how long the pool manager waits before giving up. <br> Default is waiting forever.
+     * How long a caller can wait for room in the cluster. By default callers may wait indefinitely.
+     * Set zero to try once for a place and still allow an available resource to be prepared.
+     * A positive limit also caps the caller's controlled acquisition budget, including preparation.
      */
     @Builder.Default
     @NotNull private final Timeout claimTimeout = ForeverTimeout.WAIT_FOREVER;

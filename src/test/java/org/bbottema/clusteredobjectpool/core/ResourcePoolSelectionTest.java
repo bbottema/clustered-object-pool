@@ -19,6 +19,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -34,6 +35,156 @@ class ResourcePoolSelectionTest {
 	private final AtomicInteger allocations = new AtomicInteger();
 	private final AtomicInteger selections = new AtomicInteger();
 	private final AtomicReference<AllocationContext> allocationContext = new AtomicReference<>();
+
+	@Test
+	void aChangeInEligibilityWakesBothSelectorsWithoutReleasingAResource() throws Exception {
+		final ResourceClusters<String, String, String> cluster = clusters(strategy());
+		register(cluster, "A", "B");
+		final PoolableObject<String> held = cluster.claimResourceFromPool(key("A"));
+		final Runnable recheck = cluster.eligibilitySignal("cluster");
+		final AtomicBoolean enableB = new AtomicBoolean();
+		final CountDownLatch waiting = new CountDownLatch(2);
+		final AtomicInteger capacitySignals = new AtomicInteger();
+		final ClaimOptions options = ClaimOptions.withTimeout(4, SECONDS).onCapacityWait(waiting::countDown);
+		try (AutoCloseable ignored = cluster.onCapacityChange("cluster", capacitySignals::incrementAndGet)) {
+			final Future<ResourcePoolSelection<String, String>> single = workers.submit(() ->
+					cluster.selectPoolFromCluster("cluster", options, pool -> "A".equals(pool) || enableB.get()));
+			final Future<List<ResourcePoolSelection<String, String>>> group = workers.submit(() ->
+					cluster.selectPoolCandidates("cluster", options, pool -> "A".equals(pool) || enableB.get()));
+			await(waiting);
+			enableB.set(true);
+			recheck.run();
+			assertThat(single.get(2, SECONDS).getPoolKey()).isEqualTo("B");
+			assertThat(group.get(2, SECONDS)).extracting(ResourcePoolSelection::getPoolKey).containsExactly("B", "A");
+			assertThat(capacitySignals).hasValue(0);
+			assertThat(allocations).hasValue(1);
+		} finally {
+			held.release();
+		}
+	}
+
+	@Test
+	void cancellingDuringTheLastEligibilityCheckTakesPrecedenceOverAnEmptyResult() throws Exception {
+		final ResourceClusters<String, String, String> cluster = clusters(strategy());
+		register(cluster, "A");
+		final ClaimControl control = new ClaimControl();
+		final ClaimOptions options = ClaimOptions.withoutTimeout().withClaimControl(control);
+		assertThatThrownBy(() -> cluster.selectPoolFromCluster("cluster", options, pool -> {
+			control.requestCancellation();
+			return false;
+		})).isInstanceOf(CancellationException.class);
+		assertThat(allocations).hasValue(0);
+		assertThat(selections).hasValue(0);
+	}
+
+	@Test
+	void aRetiredClustersSignalCannotReachSelectorsUsingTheSameKeyLater() throws Exception {
+		final ResourceClusters<String, String, String> cluster = clusters(strategy());
+		register(cluster, "A");
+		final Runnable retired = cluster.eligibilitySignal("cluster");
+		cluster.shutdownPool("A").get(5, SECONDS);
+		assertThat(cluster.removeEmptyCluster("cluster")).isTrue();
+		assertThatThrownBy(() -> cluster.eligibilitySignal("cluster")).isInstanceOf(IllegalStateException.class);
+		register(cluster, "A");
+		final PoolableObject<String> held = cluster.claimResourceFromPool(key("A"));
+		final AtomicInteger waits = new AtomicInteger();
+		final ClaimOptions options = ClaimOptions.withTimeout(150, MILLISECONDS).onCapacityWait(() -> {
+			if (waits.incrementAndGet() == 1) {
+				retired.run();
+			}
+		});
+		try {
+			assertThat(cluster.selectPoolFromCluster("cluster", options)).isNull();
+			assertThat(waits).hasValue(1);
+		} finally {
+			held.release();
+		}
+		assertClaim(cluster.selectPoolFromCluster("cluster"), "A");
+	}
+
+	@Test
+	void aNewEligibilitySignalUsesTheSameBudgetAndHonorsCancellation() throws Exception {
+		final ResourceClusters<String, String, String> cluster = clusters(strategy());
+		register(cluster, "A");
+		final PoolableObject<String> held = cluster.claimResourceFromPool(key("A"));
+		final Runnable recheck = cluster.eligibilitySignal("cluster");
+		final ClaimControl control = new ClaimControl();
+		final AtomicInteger waits = new AtomicInteger();
+		final ClaimOptions options = ClaimOptions.withTimeout(4, SECONDS).withClaimControl(control).onCapacityWait(() -> {
+			if (waits.incrementAndGet() == 1) {
+				recheck.run();
+			} else {
+				control.requestCancellation();
+			}
+		});
+		try {
+			assertThatThrownBy(() -> cluster.selectPoolFromCluster("cluster", options, pool -> true))
+					.isInstanceOf(CancellationException.class);
+			assertThat(waits).hasValue(2);
+		} finally {
+			held.release();
+		}
+		recheck.run();
+		assertClaim(cluster.selectPoolFromCluster("cluster"), "A");
+	}
+
+	@Test
+	void eligibilityChangesDuringInspectionAreNotLost() throws Exception {
+		final ResourceClusters<String, String, String> cluster = clusters(strategy());
+		register(cluster, "A", "B");
+		final PoolableObject<String> held = cluster.claimResourceFromPool(key("A"));
+		final AtomicBoolean changing = new AtomicBoolean(true);
+		final Runnable signal = cluster.eligibilitySignal("cluster");
+		try {
+			final ClaimOptions options = ClaimOptions.withTimeout(2, SECONDS)
+					.onCapacityWait(() -> { throw new AssertionError("Eligibility changed during inspection"); });
+			final ResourcePoolSelection<String, String> selected = cluster.selectPoolFromCluster("cluster", options, pool -> {
+				if ("B".equals(pool) && changing.getAndSet(false)) {
+					signal.run();
+					return false;
+				}
+				return true;
+			});
+			assertThat(selected.getPoolKey()).isEqualTo("B");
+			assertThatThrownBy(() -> cluster.selectPoolFromCluster("cluster", options, pool -> false))
+					.isInstanceOf(IllegalStateException.class).hasMessageContaining("eligible");
+		} finally {
+			held.release();
+		}
+	}
+
+	@Test
+	void aZeroClusterWaitCanSelectAndPrepareButNeverQueuesForABusyPool() throws Exception {
+		final ResourceClusters<String, String, String> cluster = clusters(strategy(), new Timeout(0, SECONDS));
+		register(cluster, "A");
+		final AtomicInteger waits = new AtomicInteger();
+		final ClaimOptions options = ClaimOptions.withTimeout(2, SECONDS).onCapacityWait(waits::incrementAndGet);
+		assertThat(cluster.selectPoolFromCluster("cluster", ClaimOptions.withTimeout(0, SECONDS))).isNull();
+		final ResourcePoolSelection<String, String> selection = cluster.selectPoolFromCluster("cluster", options);
+		assertThat(selection).isNotNull();
+		assertThat(cluster.selectPoolCandidates("cluster", options)).hasSize(1);
+		assertThat(cluster.selectPool(key("A"), options)).isNotNull();
+		final AllocationContext budget = options.start();
+		final PoolableObject<String> held = selection.claimWithContext(budget);
+		assertThat(held).isNotNull();
+		try {
+			assertThat(allocationContext.get().getClaimIdentity()).isSameAs(budget.getClaimIdentity());
+			assertThat(cluster.selectPoolFromCluster("cluster", options)).isNull();
+			assertThat(cluster.selectPoolCandidates("cluster", options)).isNull();
+			assertThat(cluster.claimResourceFromCluster("cluster", options)).isNull();
+			assertThat(cluster.claimResourceFromPool(key("A"), options)).isNull();
+			assertThat(cluster.claimMatchingResourceFromPool(key("A"), any -> true, options)).isNull();
+			assertThat(selection.claim(options)).isNull();
+			assertThat(waits).hasValue(0);
+		} finally {
+			held.release();
+		}
+		assertThat(selection.claimWithContext(ClaimOptions.withTimeout(0, SECONDS).start())).isNull();
+		final PoolableObject<String> reused = cluster.claimResourceFromCluster("cluster", options);
+		assertThat(reused).isSameAs(held);
+		reused.release();
+		assertThat(allocations).hasValue(1);
+	}
 
 	@Test
 	void customStrategyCanKeepItsPrimaryIdentityWhenOnlyPeersHaveCapacity() throws Exception {
@@ -246,8 +397,10 @@ class ResourcePoolSelectionTest {
 		final ResourceClusters<String, String, String> clusters = clusters(strategy());
 		register(clusters, "one");
 		final ResourcePoolSelection<String, String> previous = clusters.selectPoolFromCluster("cluster");
+		assertThat(previous.isCurrent()).isTrue();
 		clusters.shutdownPool("one").get(5, SECONDS);
 		register(clusters, "one");
+		assertThat(previous.isCurrent()).isFalse();
 		assertThatThrownBy(previous::claim).isInstanceOf(IllegalStateException.class).hasMessageContaining("retired");
 		assertThatThrownBy(() -> previous.claim(ClaimOptions.withoutTimeout())).isInstanceOf(IllegalStateException.class);
 		assertThatThrownBy(() -> previous.claimWithContext(ClaimOptions.withoutTimeout().start())).isInstanceOf(IllegalStateException.class);
@@ -457,6 +610,11 @@ class ResourcePoolSelectionTest {
 	}
 
 	private ResourceClusters<String, String, String> clusters(final RoundRobinLoadBalancing<ResourcePool<String, String>> strategy) {
+		return clusters(strategy, new Timeout(5, SECONDS));
+	}
+
+	private ResourceClusters<String, String, String> clusters(final RoundRobinLoadBalancing<ResourcePool<String, String>> strategy,
+			final Timeout claimTimeout) {
 		final ResourceClusters<String, String, String> clusters = new ResourceClusters<>(ClusterConfig.<String, String, String>builder()
 				.allocatorFactory(key -> new Allocator<String>() {
 					@Override
@@ -470,7 +628,7 @@ class ResourcePoolSelectionTest {
 						return allocate();
 					}
 				}).defaultMaxPoolSize(1).defaultExpirationPolicy(value -> false).loadBalancingStrategy(strategy)
-				.claimTimeout(new Timeout(5, SECONDS)).build());
+				.claimTimeout(claimTimeout).build());
 		owned.add(clusters);
 		return clusters;
 	}

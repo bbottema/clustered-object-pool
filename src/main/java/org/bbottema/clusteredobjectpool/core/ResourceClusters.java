@@ -155,6 +155,30 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 		return cluster.subscribe(requireNonNull(listener, "listener"));
 	}
 
+	/**
+	 * Wake selectors when your application allows a pool to serve requests again. For example, an
+	 * application might temporarily exclude one destination during maintenance. Capture this signal
+	 * before starting selection and run it after updating the state read by your eligibility predicate.
+	 * <p>
+	 * The signal wakes callers waiting to select a pool in this cluster. They check their own predicates
+	 * again within the original timeout. Running the signal takes no pool lock, invokes no application
+	 * callbacks and leaves the load balancer alone. A replacement cluster needs its own signal.
+	 *
+	 * @return a signal for the currently registered cluster
+	 * @throws IllegalStateException if the cluster is unknown
+	 * @see #selectPoolFromCluster(Object, ClaimOptions, Predicate)
+	 * @see #selectPoolCandidates(Object, ClaimOptions, Predicate)
+	 * @since 5.1.0
+	 */
+	@NotNull
+	public Runnable eligibilitySignal(final ClusterKey key) {
+		final ResourcePools<PoolKey, T> cluster = findCluster(key);
+		if (cluster == null) {
+			throw new IllegalStateException("Register the cluster before requesting its eligibility signal");
+		}
+		return cluster.eligibilitySignal();
+	}
+
 	/** Waits for any member with room, keeping the legacy allocator's untimed preparation contract. */
 	@Nullable
 	public PoolableObject<T> claimResourceFromCluster(final ClusterKey key) throws InterruptedException {
@@ -175,8 +199,9 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 				return null;
 			}
 			// A competing borrower may have won since selection. Only a combined claim may reconsider.
-			final PoolableObject<T> object = selected.claimIfAvailable(legacy ? null : budget.limitedTo(getClusterConfig(key).getClaimTimeout()));
-			if (object != null) {
+			final PoolableObject<T> object = selected.claimIfAvailable(legacy ? null
+					: ClaimBudget.applyClusterTimeout(budget, getClusterConfig(key).getClaimTimeout()));
+			if (object != null || !budget.isCapacityWaitAllowed()) {
 				return object;
 			}
 		}
@@ -216,7 +241,7 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	 * <p>
 	 * No capacity is reserved, and a selection needs no cleanup. When ready, call
 	 * {@link ResourcePoolSelection#claim(ClaimOptions)} on the chosen candidate. Selection and claiming have separate
-	 * timeout budgets, capped by the configured cluster timeout; pass your remaining application budget when claiming
+	 * timeout budgets, capped by a positive cluster timeout. Pass your remaining application budget when claiming
 	 * if both must fit one deadline. A busy pool is not necessarily a failed destination.
 	 *
 	 * @param key the cluster whose registered pools should be considered
@@ -234,11 +259,13 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	/**
 	 * Choose the first candidate from eligible members with room. If no member qualifies, return the captured
 	 * registrations without advancing the strategy so the caller can account for the skipped members.
-	 * The eligibility test runs during selection and must be fast and side-effect free.
+	 * The eligibility test runs during selection and must be fast and side-effect free. When the set of permitted
+	 * destinations changes, run the signal from {@link #eligibilitySignal(Object)} to wake waiting selectors.
 	 */
 	@Nullable
 	public List<ResourcePoolSelection<PoolKey, T>> selectPoolCandidates(final ClusterKey key, @NotNull final ClaimOptions options,
 			@NotNull final Predicate<PoolKey> eligible) throws InterruptedException {
+		requireNonNull(eligible, "eligible");
 		final AllocationContext context = startClaim(key, options);
 		if (context == null) {
 			return null;
@@ -275,6 +302,27 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	@Nullable
 	public ResourcePoolSelection<PoolKey, T> selectPoolFromCluster(final ClusterKey key, @NotNull final ClaimOptions options)
 			throws InterruptedException {
+		return selectPoolFromCluster(key, options, pool -> true);
+	}
+
+	/**
+	 * Choose a pool with room among the destinations your application permits. For example, you can
+	 * skip pools undergoing maintenance. If the permitted pools are full, selection waits for room
+	 * within the supplied budget. A cluster configured with a zero wait tries once.
+	 *
+	 * @param key the cluster to search
+	 * @param options the caller's timeout and cancellation controls
+	 * @param eligible which pools may serve this request. Keep the predicate quick and side-effect free.
+	 * @return the selected registration or null if time ran out or no place was available within the wait limit
+	 * @throws IllegalStateException if the cluster is unknown, empty or has no eligible member
+	 * @throws InterruptedException if selection is interrupted
+	 * @see #eligibilitySignal(Object)
+	 * @since 5.1.0
+	 */
+	@Nullable
+	public ResourcePoolSelection<PoolKey, T> selectPoolFromCluster(final ClusterKey key, @NotNull final ClaimOptions options,
+			@NotNull final Predicate<PoolKey> eligible) throws InterruptedException {
+		requireNonNull(eligible, "eligible");
 		final AllocationContext context = startClaim(key, options);
 		if (context == null) {
 			return null;
@@ -286,7 +334,7 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 		if (cluster == null) {
 			throw new IllegalStateException("Register a pool before selecting from this cluster");
 		}
-		final ResourcePool<PoolKey, T> selected = cluster.cycle(getLoadBalancingStrategy(key), context);
+		final ResourcePool<PoolKey, T> selected = cluster.cycle(getLoadBalancingStrategy(key), context, eligible);
 		return selected == null || !ClaimBudget.active(context) ? null
 				: new ResourcePoolSelection<>(selected, getClusterConfig(key).getClaimTimeout());
 	}
@@ -468,7 +516,8 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 			return null;
 		}
 		try {
-			final AllocationContext limited = context.limitedTo(resourceClusterConfigs.getOrDefault(key, clusterConfig).getClaimTimeout());
+			final AllocationContext limited = ClaimBudget.applyClusterTimeout(context,
+					resourceClusterConfigs.getOrDefault(key, clusterConfig).getClaimTimeout());
 			return ClaimBudget.active(limited) ? limited : null;
 		} finally {
 			registryLock.unlock();

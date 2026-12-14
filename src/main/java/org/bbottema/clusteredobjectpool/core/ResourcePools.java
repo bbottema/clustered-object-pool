@@ -12,7 +12,7 @@ import org.bbottema.genericobjectpool.CancellationRegistration;
 
 import java.util.Collections;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Semaphore;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -38,7 +38,7 @@ final class ResourcePools<PoolKey, T> {
 	private final Map<ResourcePool<PoolKey, T>, Future<Void>> poolsShuttingDown = new ConcurrentHashMap<>();
 	private boolean retired;
 	private final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
-	private final AtomicLong changes = new AtomicLong();
+	private final SelectionChanges changes = new SelectionChanges();
 
 	CapacitySubscription subscribe(final Runnable listener) {
 		final Runnable registration = listener::run;
@@ -47,12 +47,55 @@ final class ResourcePools<PoolKey, T> {
 	}
 
 	private void signalChange() {
-		changes.incrementAndGet();
+		changes.run();
 		for (final Runnable listener : listeners) {
 			try {
 				listener.run();
 			} catch (RuntimeException failure) {
 				org.slf4j.LoggerFactory.getLogger(ResourcePools.class).warn("A cluster capacity listener failed", failure);
+			}
+		}
+	}
+
+	Runnable eligibilitySignal() {
+		return changes;
+	}
+
+	/**
+	 * An application may retain the signal after retiring its cluster or run it under its own lock.
+	 * Keep the signal independent of pools, configuration and application callbacks.
+	 */
+	private static final class SelectionChanges implements Runnable {
+		private final AtomicLong revision = new AtomicLong();
+		private final CopyOnWriteArrayList<CountDownLatch> waiters = new CopyOnWriteArrayList<>();
+
+		long revision() {
+			return revision.get();
+		}
+
+		boolean awaitChange(final long observedRevision, final AllocationContext context) throws InterruptedException {
+			final CountDownLatch changed = new CountDownLatch(1);
+			// A short-lived context keeps retired cancellation handlers off the caller's ongoing claim.
+			final AllocationContext wait = context.limitedTo(org.bbottema.genericobjectpool.util.ForeverTimeout.WAIT_FOREVER);
+			waiters.add(changed);
+			try (CancellationRegistration stop = wait.onCancellation(changed::countDown)) {
+				// A return or eligibility change between inspection and subscription also requires a fresh selection.
+				if (revision() != observedRevision) {
+					return ClaimBudget.active(context);
+				}
+				context.capacityWaitStarted();
+				final boolean signalled = changed.await(context.getRemainingTime(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS);
+				return ClaimBudget.active(context) && signalled;
+			} finally {
+				waiters.remove(changed);
+			}
+		}
+
+		@Override
+		public void run() {
+			revision.incrementAndGet();
+			for (final CountDownLatch waiter : waiters) {
+				waiter.countDown();
 			}
 		}
 	}
@@ -108,7 +151,15 @@ final class ResourcePools<PoolKey, T> {
 
 	ResourcePool<PoolKey, T> cycle(final LoadBalancingStrategy<ResourcePool<PoolKey, T>, Collection<ResourcePool<PoolKey, T>>> strategy,
 			final AllocationContext context) throws InterruptedException {
-		final List<ResourcePool<PoolKey, T>> result = select(strategy, context, false, key -> true);
+		return cycle(strategy, context, key -> true);
+	}
+
+	ResourcePool<PoolKey, T> cycle(final LoadBalancingStrategy<ResourcePool<PoolKey, T>, Collection<ResourcePool<PoolKey, T>>> strategy,
+			final AllocationContext context, final Predicate<PoolKey> eligible) throws InterruptedException {
+		final List<ResourcePool<PoolKey, T>> result = select(strategy, context, false, eligible);
+		if (result != null && result.isEmpty()) {
+			throw new IllegalStateException("No eligible pool in this cluster");
+		}
 		return result == null ? null : result.get(0);
 	}
 
@@ -116,7 +167,7 @@ final class ResourcePools<PoolKey, T> {
 			final LoadBalancingStrategy<ResourcePool<PoolKey, T>, Collection<ResourcePool<PoolKey, T>>> strategy,
 			final AllocationContext context, final boolean includeAlternatives, final Predicate<PoolKey> eligible) throws InterruptedException {
 		while (ClaimBudget.active(context)) {
-			final long revision = changes.get();
+			final long revision = changes.revision();
 			final List<ResourcePool<PoolKey, T>> selection = selectReady(strategy, context, includeAlternatives, eligible);
 			if (selection != null || !ClaimBudget.active(context)) {
 				return selection;
@@ -129,19 +180,7 @@ final class ResourcePools<PoolKey, T> {
 	}
 
 	private boolean awaitAvailability(final long revision, final AllocationContext context) throws InterruptedException {
-		final Semaphore changed = new Semaphore(0);
-		// Avoid accumulating closed cancellation registrations on the outer context during a long wait.
-		final AllocationContext wait = context.limitedTo(org.bbottema.genericobjectpool.util.ForeverTimeout.WAIT_FOREVER);
-		try (CapacitySubscription ignored = subscribe(changed::release);
-			 CancellationRegistration stop = wait.onCancellation(changed::release)) {
-			// A return between inspection and subscription must also wake this caller.
-			if (changes.get() == revision) {
-				context.capacityWaitStarted();
-				final boolean signalled = changed.tryAcquire(context.getRemainingTime(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS);
-				return ClaimBudget.active(context) && signalled;
-			}
-			return ClaimBudget.active(context);
-		}
+		return context.isCapacityWaitAllowed() && changes.awaitChange(revision, context);
 	}
 
 	private List<ResourcePool<PoolKey, T>> selectReady(
@@ -166,11 +205,15 @@ final class ResourcePools<PoolKey, T> {
 					}
 				}
 			}
+			// A cancellation during the last predicate still wins when every member was excluded.
+			if (!ClaimBudget.active(context)) {
+				return null;
+			}
 			if (!anyEligible) {
 				// Let recovery policy account for every skipped registration without waiting or rotating.
 				return includeAlternatives ? members : Collections.emptyList();
 			}
-			if (ready.isEmpty() || !ClaimBudget.active(context)) {
+			if (ready.isEmpty()) {
 				return null;
 			}
 			final ResourcePool<PoolKey, T> first = chooseAvailable(strategy, members, ready);

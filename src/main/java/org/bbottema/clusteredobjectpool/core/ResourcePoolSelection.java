@@ -33,6 +33,17 @@ public final class ResourcePoolSelection<PoolKey, T> {
 		return pool.hasCapacity();
 	}
 
+	/**
+	 * Is this the original, still registered pool? Use this when looking up settings by key after selection.
+	 * Reusing the key for a new pool leaves this selection retired. A concurrent shutdown can still win
+	 * between this check and a claim.
+	 *
+	 * @since 5.1.0
+	 */
+	public boolean isCurrent() {
+		return !pool.isRetired();
+	}
+
 	/** Returns the original key, without initializing the pool or allocating a resource. */
 	public PoolKey getPoolKey() {
 		return pool.getPoolKey();
@@ -45,7 +56,8 @@ public final class ResourcePoolSelection<PoolKey, T> {
 	}
 
 	/**
-	 * Claims from this registration with a fresh acquisition budget, capped by the cluster's configured timeout.
+	 * Claims from this registration with a fresh acquisition budget, capped by any positive cluster timeout.
+	 * A zero cluster wait tries once for an available place and still allows time for resource preparation.
 	 * Time spent selecting or doing application work between selection and this call is not part of that budget.
 	 * Supply your remaining time here when selection and acquisition must fit one application deadline.
 	 * Returns null on timeout; cancellation throws {@link java.util.concurrent.CancellationException}.
@@ -66,7 +78,7 @@ public final class ResourcePoolSelection<PoolKey, T> {
 	 */
 	@Nullable
 	public PoolableObject<T> claimWithContext(@NotNull final AllocationContext context) throws InterruptedException {
-		final AllocationContext limited = requireNonNull(context, "context").limitedTo(claimTimeout);
+		final AllocationContext limited = ClaimBudget.applyClusterTimeout(requireNonNull(context, "context"), claimTimeout);
 		return ClaimBudget.active(limited) ? pool.claim(limited) : null;
 	}
 }

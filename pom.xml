@@ -19,7 +19,7 @@
 
 	<properties>
 		<automaticModuleName>org.bbottema.clusteredobjectpool</automaticModuleName>
-		<generic-object-pool.version>2.7.0</generic-object-pool.version>
+		<generic-object-pool.version>2.8.0</generic-object-pool.version>
 		<license.owner.name>Benny Bottema</license.owner.name>
 		<license.owner.email>benny@bennybottema.com</license.owner.email>
 	</properties>
@@ -146,7 +146,7 @@
 		<dependency>
 			<groupId>org.projectlombok</groupId>
 			<artifactId>lombok</artifactId>
-			<version>1.18.2</version>
+			<version>1.18.46</version>
 			<scope>provided</scope>
 		</dependency>
     </dependencies>

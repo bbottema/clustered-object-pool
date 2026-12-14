@@ -3,6 +3,12 @@ https://github.com/bbottema/clustered-object-pool
 
 RELEASE NOTES clustered-object-pool
 
+v5.1.0 (14 December 2026)
+
+- #38: Select a single eligible member and use eligibilitySignal(...) to wake callers after a change in application policy.
+- Check whether a selection still refers to a live registration with isCurrent().
+- A cluster claim timeout of zero now tries once for an available place. A zero caller budget still expires immediately.
+
 v5.0.0 (13 December 2026)
 
 - #35: Load-balance among members with room. When every pool is full, wait across the cluster within the original timeout.

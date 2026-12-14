@@ -1,6 +1,6 @@
 [![APACHE v2 License](https://img.shields.io/badge/license-apachev2-blue.svg?style=flat)](LICENSE-2.0.txt) 
 [![Latest Release](https://img.shields.io/maven-central/v/com.github.bbottema/clustered-object-pool.svg?style=flat)](http://search.maven.org/#search%7Cgav%7C1%7Cg%3A%22com.github.bbottema%22%20AND%20a%3A%22clustered-object-pool%22) 
-[![Javadocs](https://img.shields.io/badge/javadoc-5.0.0-brightgreen.svg?color=brightgreen)](https://www.javadoc.io/doc/com.github.bbottema/clustered-object-pool)
+[![Javadocs](https://img.shields.io/badge/javadoc-5.1.0-brightgreen.svg?color=brightgreen)](https://www.javadoc.io/doc/com.github.bbottema/clustered-object-pool)
 [![Codacy](https://img.shields.io/codacy/grade/7a0dc698534d4c9eb459709f7c3fbfe5.svg?style=flat)](https://www.codacy.com/app/b-bottema/clustered-object-pool)
 
 # clustered-object-pool
@@ -16,7 +16,7 @@ Maven Dependency Setup
 <dependency>
 	<groupId>com.github.bbottema</groupId>
 	<artifactId>clustered-object-pool</artifactId>
-	<version>5.0.0</version>
+	<version>5.1.0</version>
 </dependency>
 ```
 
@@ -24,6 +24,11 @@ For JPMS applications, the published JAR declares the stable automatic module na
 `org.bbottema.clusteredobjectpool`.
 
 ## Release Notes
+
+5.1.0 (14 December 2026)
+
+- [#38](https://github.com/bbottema/clustered-object-pool/issues/38) lets applications filter a single destination and wake waiting selectors when an eligible member returns to service. `isCurrent()` checks the identity of a captured registration.
+- A cluster claim timeout of zero tries immediately for capacity. Allocation and validation can use the caller's remaining budget. Uses [Generic Object Pool 2.8.0](https://github.com/bbottema/generic-object-pool/releases/tag/2.8.0). Both retain Java 8 support.
 
 5.0.0 (13 December 2026)
 
@@ -157,8 +162,10 @@ Creating a control does not cancel anything. An explicit request produces `Cance
 returns `null`, and thread interruption remains `InterruptedException`. Release or invalidate a returned resource as
 usual: cancellation of acquisition does not revoke it after handoff.
 
-One monotonic budget covers registration, selection, waiting and resource preparation. A configured cluster claim
-timeout can shorten that budget, never extend it. Existing overloads keep their configured legacy wait semantics.
+One monotonic budget covers registration, selection, waiting and resource preparation. A positive cluster claim
+timeout can shorten that budget. If the cluster's `claimTimeout` is zero, a caller tries once for an available
+place. When one is available, the caller's remaining budget still covers allocation or validation.
+`ClaimOptions.withTimeout(0, SECONDS)` expires immediately, even if a place is available.
 Matching never creates a cluster, registers a pool or initializes an unfinished registration.
 
 Factories and load-balancing callbacks still run on the calling thread. Library-owned lock waits are cancellable;
@@ -275,6 +282,33 @@ try (CapacitySubscription changes = clusters.onCapacityChange("orders", dispatch
 Your dispatcher can recheck on wake-up. A check leaves the balancing position untouched and reserves nothing.
 Close the subscription before removing a cluster.
 
+#### Choosing from the pools your application permits
+
+Say one pool is full and the other is undergoing maintenance. Once the second pool comes back, the caller
+can use it straight away if you tell the cluster that the list of permitted pools has changed.
+
+```java
+Set<String> inService = ConcurrentHashMap.newKeySet();
+inService.add("A");
+Runnable reconsider = clusters.eligibilitySignal("orders");
+
+// On the selection thread, wait up to ten seconds for a permitted pool with room.
+ResourcePoolSelection<String, Connection> selected = clusters.selectPoolFromCluster(
+    "orders", ClaimOptions.withTimeout(10, SECONDS), inService::contains);
+
+// On another thread, once maintenance ends
+inService.add("B");
+reconsider.run();
+```
+
+Capture the signal from the registered cluster before starting selection. Running it wakes waiting selectors
+to check their own predicates again. The original deadlines continue running. Capacity listeners only hear about
+changes in the pool itself. Obtain another signal if you remove and recreate the cluster.
+
+Single selection throws `IllegalStateException` if the predicate excludes every member. The candidate-list method
+still returns all registrations so the application can account for each one. The predicate controls its first choice.
+Keep this check quick because it runs under the load-balancing lock.
+
 **Upgrading from 4.x.** The collection supplied to `cycle` can contain just the available members, even a single
 member. Override `cycleAvailable` to consult full membership if your strategy gives a member a particular role.
 If you call `selectPoolFromCluster` or `selectPoolCandidates` before preparing destination-specific work, allow
@@ -359,16 +393,18 @@ Register the pools first. Selection uses the load balancer to choose a pool with
 full. Selection itself allocates no resources.
 Check for `null` on timeout, as with ordinary clustered claims. Addressed selection is available through `selectPool(key, claimOptions)`.
 The selection stays bound to that registration: shutting it down makes later claims fail, even if its key is registered again.
+If you look up application settings by key, `selected.isCurrent()` lets you detect a registration retired during that lookup.
+Retirement can still happen between the check and the claim.
 
 If another integration layer has already started the acquisition budget, use `selected.claimWithContext(context)`.
-It preserves `context.getClaimIdentity()`, cancellation and elapsed time while capping the budget by the configured
-cluster timeout. For example, an allocator callback can use that identity to find the caller's metrics or tracing context.
+It preserves `context.getClaimIdentity()`, cancellation and elapsed time while applying the cluster's wait limit.
+For example, an allocator callback can use that identity to find the caller's metrics or tracing context.
 Do not start another context for the same claim; start a fresh one for an independent claim. Existing `claim(options)`
 still starts its budget at the call, and a pinned selection never redirects to a replacement registration.
 It reserves no capacity, keeps no pool alive, and does not need closing. The claimed resource still needs release or invalidation.
 The pool does not perform or manage your intervening work. If you are ready to borrow immediately, keep using the combined claim method.
 
-Selection and acquisition each start a timeout budget capped by the configured cluster timeout. Time spent between them is application
+Selection and acquisition each start a timeout budget capped by any positive cluster timeout. Time spent between them is application
 work. Supply the remaining application deadline when claiming if both operations must share one total deadline.
 The combined claim can reconsider another pool if capacity disappears between selection and acquisition. See [#29](https://github.com/bbottema/clustered-object-pool/issues/29).
 
