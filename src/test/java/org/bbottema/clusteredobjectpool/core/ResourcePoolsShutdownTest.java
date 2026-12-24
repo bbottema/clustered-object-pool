@@ -1,5 +1,6 @@
 package org.bbottema.clusteredobjectpool.core;
 
+import org.bbottema.clusteredobjectpool.core.api.ResourceKey.ResourceClusterAndPoolKey;
 import org.bbottema.genericobjectpool.Allocator;
 import org.bbottema.genericobjectpool.GenericObjectPool;
 import org.bbottema.genericobjectpool.PoolConfig;
@@ -17,6 +18,65 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ResourcePoolsShutdownTest {
+
+	@Test
+	void aFailingChangeListenerCannotStrandARetiredRegistration() throws Exception {
+		final ResourcePools<String, Boolean> registrations = new ResourcePools<>(new ArrayList<>());
+		final GenericObjectPool<Boolean> pool = new GenericObjectPool<>(
+				PoolConfig.<Boolean>builder().maxPoolsize(1).build(),
+				new Allocator<Boolean>() {
+					@Override public Boolean allocate() { return true; }
+				});
+		final CountDownLatch signalled = new CountDownLatch(1);
+		try {
+			registrations.register("service", () -> pool, true, null);
+			registrations.subscribe(() -> {
+				signalled.countDown();
+				throw new AssertionError("listener failed during retirement");
+			});
+			registrations.shutdownPool("service").get(5, TimeUnit.SECONDS);
+			assertThat(signalled.getCount()).isZero();
+			assertThat(registrations.trackedShuttingDownPoolCount()).isZero();
+		} finally {
+			pool.shutdown().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void retirementCompletesEvenIfTheCallingThreadCannotCreateAHelper() throws Exception {
+		final ResourceClusters<String, String, Boolean> clusters = new ResourceClusters<>(ClusterConfig.<String, String, Boolean>builder()
+				.defaultExpirationPolicy(value -> false).defaultMaxPoolSize(1)
+				.allocatorFactory(key -> new Allocator<Boolean>() {
+					@Override public Boolean allocate() { return true; }
+				}).build());
+		final ResourceClusterAndPoolKey<String, String> key = new ResourceClusterAndPoolKey<>("region", "service");
+		final PoolableObject<Boolean> lease = clusters.claimResourceFromPool(key);
+		final InheritableThreadLocal<String> local = new InheritableThreadLocal<String>() {
+			@Override protected String childValue(final String parent) {
+				throw new IllegalStateException("caller cannot create another thread");
+			}
+		};
+		try {
+			final Future<Void> first;
+			final Future<?> again;
+			local.set("fixture");
+			try {
+				first = clusters.shutdownPool("service");
+				again = clusters.shutDown();
+			} finally {
+				local.remove();
+			}
+			first.cancel(true);
+			assertThat(again.isDone()).isFalse();
+			assertThat(clusters.removeEmptyCluster("region")).isFalse();
+			lease.release();
+			again.get(5, TimeUnit.SECONDS);
+			assertThat(clusters.removeEmptyCluster("region")).isTrue();
+		} finally {
+			lease.invalidate();
+			clusters.shutDown().get(5, TimeUnit.SECONDS);
+		}
+	}
 
 	@Test
 	void forgetsRetiredPoolOnlyAfterItsDeallocationFinishes() throws Exception {

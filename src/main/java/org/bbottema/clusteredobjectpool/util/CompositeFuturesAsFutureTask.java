@@ -1,8 +1,10 @@
 package org.bbottema.clusteredobjectpool.util;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -22,12 +24,43 @@ public class CompositeFuturesAsFutureTask extends FutureTask<Void> {
 		});
 	}
 
+	/**
+	 * Run the completion once every input settles, including after failure. With completion stages this can
+	 * happen on the last pool worker or on the caller if everything has already finished. Keep the action
+	 * brief. Cancelling the returned view leaves the completion action responsible for cleanup.
+	 */
 	public static Future<Void> ofFutures(final List<Future<Void>> futures, final Runnable completion) {
-		ExecutorService executorService = newSingleThreadExecutor(defaultThreadFactory());
-		final CompositeFuturesAsFutureTask future = new CompositeFuturesAsFutureTask(futures, completion);
-		executorService.execute(future);
-		executorService.shutdown();
-		return future;
+		final List<Future<Void>> inputs = new ArrayList<>(futures);
+		final CompositeFuturesAsFutureTask task = new CompositeFuturesAsFutureTask(inputs, completion);
+		if (inputs.stream().allMatch(CompletableFuture.class::isInstance)) {
+			// Pool retirement must work even when the caller can no longer create a thread.
+			CompletableFuture.allOf(inputs.toArray(new CompletableFuture<?>[0]))
+					.whenComplete((ignored, failure) -> task.run());
+		} else {
+			// Legacy callers can supply arbitrary Future implementations that only support waiting.
+			final ExecutorService worker = newSingleThreadExecutor(defaultThreadFactory());
+			try {
+				worker.execute(task);
+			} finally {
+				worker.shutdown();
+			}
+		}
+		return task.result;
+	}
+
+	private final CompletableFuture<Void> result = new CompletableFuture<>();
+
+	@Override
+	protected void done() {
+		try {
+			get();
+			result.complete(null);
+		} catch (ExecutionException failure) {
+			result.completeExceptionally(failure.getCause());
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			result.completeExceptionally(interrupted);
+		}
 	}
 
 	private CompositeFuturesAsFutureTask(final List<Future<Void>> futures, final Runnable completion) {

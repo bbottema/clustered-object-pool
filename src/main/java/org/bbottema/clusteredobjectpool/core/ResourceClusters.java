@@ -21,9 +21,13 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.Future;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 import static java.util.Objects.requireNonNull;
@@ -43,8 +47,12 @@ import static java.util.Objects.requireNonNull;
  *    <li>Cluster 2, serverD, serverE</li>
  * </ol>
  *
+ * Use stable keys. If a key's {@code hashCode()} or {@code equals()} tries to change this registry
+ * during lookup, the nested operation throws {@link IllegalStateException}. Read-only queries and
+ * operations on independent registries remain available.
+ *
  * @param <ClusterKey> Anything, to identify a group of resources pools. For example {@code String} if your cluster
- *  *                  keys are going to be "cluster1", "cluster2" etc. Or {@code UUID} for uuid's (or again String for {@code UUID.toString()}).
+ *                      keys are names such as "cluster1" and "cluster2", or a {@link java.util.UUID}.
  * @param <PoolKey>    The resource for which multiple objects will be created in a generic-object-pool object pool.<br>
  *                     For example a javax.mail {@code Session} object for which multiple {@code Transport} connections can be created.
  * @param <T>          The resulting {@link PoolableObject} object that the allocators will create for the pool key.<br>
@@ -53,11 +61,10 @@ import static java.util.Objects.requireNonNull;
 @SuppressWarnings("unused")
 public class ResourceClusters<ClusterKey, PoolKey, T> {
 
-	private final Lock registryLock = new ReentrantLock();
+	private final RegistryLock registryLock = new RegistryLock();
 	// Existing strategies remain serialized, but they never hold the registry's bookkeeping lock.
 	private final Lock selectionLock = new ReentrantLock();
-	private final Map<ClusterKey, ResourcePools<PoolKey, T>> resourceClusters = new HashMap<>();
-	private final Map<ClusterKey, ClusterConfig<ClusterKey, PoolKey, T>> resourceClusterConfigs = new HashMap<>();
+	private final Map<ClusterKey, RegisteredCluster> resourceClusters = new HashMap<>();
 	@Getter @NotNull private final ClusterConfig<ClusterKey, PoolKey, T> clusterConfig;
 
 	public ResourceClusters(final ClusterConfig<ClusterKey, PoolKey, T> clusterConfig) {
@@ -71,24 +78,23 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	 */
 	public void registerResourceCluster(@NotNull final ClusterKey key,
 			@NotNull final ClusterConfig<ClusterKey, PoolKey, T> config) {
-		final ResourcePools<PoolKey, T> cluster;
+		registryLock.requireIndependentChange();
+		final RegisteredCluster cluster;
 		registryLock.lock();
 		try {
 			if (resourceClusters.containsKey(key)) {
 				throw new IllegalArgumentException("Cluster already exists for key " + key);
 			}
-			resourceClusterConfigs.put(key, config);
-			cluster = createCluster(key);
+			cluster = createCluster(key, config);
 		} finally {
 			registryLock.unlock();
 		}
-		prepareLegacySelection(cluster);
+		prepareLegacySelection(cluster.pools);
 	}
 
 	/** Registers a pool using its cluster's default expiration policy and core/max sizing. */
 	public void registerResourcePool(final ResourceKey<ClusterKey, PoolKey> key) {
-		final ClusterConfig<ClusterKey, PoolKey, T> config = getClusterConfig(key.getClusterKey());
-		registerResourcePool(key, config.getDefaultExpirationPolicy(), config.getDefaultCorePoolSize(), config.getDefaultMaxPoolSize());
+		registerPool(key, cluster -> cluster.newDefaultPool(key));
 	}
 
 	/**
@@ -98,9 +104,13 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	 */
 	public void registerResourcePool(@NotNull final ResourceKey<ClusterKey, PoolKey> key,
 			@NotNull final ExpirationPolicy<T> expirationPolicy, final int corePoolSize, final int maxPoolSize) {
+		registerPool(key, cluster -> newPool(key, expirationPolicy, corePoolSize, maxPoolSize, cluster.config.getThreadFactory()));
+	}
+
+	private void registerPool(final ResourceKey<ClusterKey, PoolKey> key, final Function<RegisteredCluster, GenericObjectPool<T>> create) {
 		try {
-			final ResourcePools<PoolKey, T> cluster = findOrCreateCluster(key.getClusterKey(), null);
-			cluster.register(key.getPoolKey(), () -> newPool(key, expirationPolicy, corePoolSize, maxPoolSize), true, null);
+			final RegisteredCluster cluster = findOrCreateCluster(key.getClusterKey());
+			cluster.pools.register(key.getPoolKey(), () -> create.apply(cluster), true, null);
 		} catch (InterruptedException interrupted) {
 			// No interruptible wait is used by this legacy registration route.
 			Thread.currentThread().interrupt();
@@ -122,12 +132,8 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	/** Returns cluster-specific settings, or the global defaults. */
 	@NotNull
 	public ClusterConfig<ClusterKey, PoolKey, T> getClusterConfig(@NotNull final ClusterKey key) {
-		registryLock.lock();
-		try {
-			return resourceClusterConfigs.getOrDefault(key, clusterConfig);
-		} finally {
-			registryLock.unlock();
-		}
+		final RegisteredCluster cluster = lookup(key);
+		return cluster == null ? clusterConfig : cluster.config;
 	}
 
 	/** Can any member reuse or allocate an object? This neither claims an object nor advances load balancing. */
@@ -182,25 +188,27 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	/** Waits for any member with room, keeping the legacy allocator's untimed preparation contract. */
 	@Nullable
 	public PoolableObject<T> claimResourceFromCluster(final ClusterKey key) throws InterruptedException {
-		final ResourcePools<PoolKey, T> cluster = findOrCreateCluster(key, null);
-		final Timeout timeout = getClusterConfig(key).getClaimTimeout();
+		final RegisteredCluster cluster = findOrCreateCluster(key);
+		final Timeout timeout = cluster.config.getClaimTimeout();
 		if (timeout.getDuration() <= 0) {
-			return cluster.claimImmediately(getLoadBalancingStrategy(key));
+			return cluster.pools.claimImmediately(cluster.strategy());
 		}
 		final AllocationContext wait = ClaimOptions.withoutTimeout().start().limitedTo(timeout);
-		return claimAvailable(key, cluster, wait, true);
+		return claimAvailable(cluster, wait, true);
 	}
 
-	private PoolableObject<T> claimAvailable(final ClusterKey key, final ResourcePools<PoolKey, T> cluster,
+	private PoolableObject<T> claimAvailable(final RegisteredCluster cluster,
 			final AllocationContext budget, final boolean legacy) throws InterruptedException {
 		while (ClaimBudget.active(budget)) {
-			final ResourcePool<PoolKey, T> selected = cluster.cycle(getLoadBalancingStrategy(key), budget);
+			final ResourcePool<PoolKey, T> selected = cluster.pools.cycle(cluster.strategy(), budget);
 			if (selected == null || !ClaimBudget.active(budget)) {
 				return null;
 			}
 			// A competing borrower may have won since selection. Only a combined claim may reconsider.
+			// A lost place retires that candidate's cancellation handlers. Each visit needs its own
+			// registration scope, with the original start time and claim identity.
 			final PoolableObject<T> object = selected.claimIfAvailable(legacy ? null
-					: ClaimBudget.applyClusterTimeout(budget, getClusterConfig(key).getClaimTimeout()));
+					: ClaimBudget.applyClusterTimeout(budget, cluster.config.getClaimTimeout()));
 			if (object != null || !budget.isCapacityWaitAllowed()) {
 				return object;
 			}
@@ -265,25 +273,21 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	@Nullable
 	public List<ResourcePoolSelection<PoolKey, T>> selectPoolCandidates(final ClusterKey key, @NotNull final ClaimOptions options,
 			@NotNull final Predicate<PoolKey> eligible) throws InterruptedException {
+		registryLock.requireIndependentChange();
 		requireNonNull(eligible, "eligible");
-		final AllocationContext context = startClaim(key, options);
-		if (context == null) {
+		final Claim claim = startClaim(key, options, false);
+		if (claim == null) {
 			return null;
 		}
-		final ResourcePools<PoolKey, T> cluster = findCluster(key, context);
-		if (!ClaimBudget.active(context)) {
-			return null;
-		}
-		if (cluster == null) {
-			throw new IllegalStateException("Register a pool before selecting from this cluster");
-		}
-		final List<ResourcePool<PoolKey, T>> candidates = cluster.candidates(getLoadBalancingStrategy(key), context, eligible);
+		final RegisteredCluster cluster = claim.requireCluster();
+		final AllocationContext context = claim.context;
+		final List<ResourcePool<PoolKey, T>> candidates = cluster.pools.candidates(cluster.strategy(), context, eligible);
 		if (candidates == null || !ClaimBudget.active(context)) {
 			return null;
 		}
 		final List<ResourcePoolSelection<PoolKey, T>> selections = new ArrayList<>();
 		for (final ResourcePool<PoolKey, T> candidate : candidates) {
-			selections.add(new ResourcePoolSelection<>(candidate, getClusterConfig(key).getClaimTimeout()));
+			selections.add(new ResourcePoolSelection<>(candidate, cluster.config.getClaimTimeout()));
 		}
 		return Collections.unmodifiableList(selections);
 	}
@@ -322,21 +326,17 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	@Nullable
 	public ResourcePoolSelection<PoolKey, T> selectPoolFromCluster(final ClusterKey key, @NotNull final ClaimOptions options,
 			@NotNull final Predicate<PoolKey> eligible) throws InterruptedException {
+		registryLock.requireIndependentChange();
 		requireNonNull(eligible, "eligible");
-		final AllocationContext context = startClaim(key, options);
-		if (context == null) {
+		final Claim claim = startClaim(key, options, false);
+		if (claim == null) {
 			return null;
 		}
-		final ResourcePools<PoolKey, T> cluster = findCluster(key, context);
-		if (!ClaimBudget.active(context)) {
-			return null;
-		}
-		if (cluster == null) {
-			throw new IllegalStateException("Register a pool before selecting from this cluster");
-		}
-		final ResourcePool<PoolKey, T> selected = cluster.cycle(getLoadBalancingStrategy(key), context, eligible);
+		final RegisteredCluster cluster = claim.requireCluster();
+		final AllocationContext context = claim.context;
+		final ResourcePool<PoolKey, T> selected = cluster.pools.cycle(cluster.strategy(), context, eligible);
 		return selected == null || !ClaimBudget.active(context) ? null
-				: new ResourcePoolSelection<>(selected, getClusterConfig(key).getClaimTimeout());
+				: new ResourcePoolSelection<>(selected, cluster.config.getClaimTimeout());
 	}
 
 	/**
@@ -348,15 +348,8 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	 */
 	@Nullable
 	public PoolableObject<T> claimResourceFromCluster(final ClusterKey key, final ClaimOptions options) throws InterruptedException {
-		final AllocationContext context = startClaim(key, options);
-		if (context == null) {
-			return null;
-		}
-		final ResourcePools<PoolKey, T> cluster = findOrCreateCluster(key, context);
-		if (cluster == null) {
-			return null;
-		}
-		return claimAvailable(key, cluster, context, false);
+		final Claim claim = startClaim(key, options, true);
+		return claim == null ? null : claimAvailable(claim.cluster, claim.context, false);
 	}
 
 	/**
@@ -377,26 +370,71 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	@Nullable
 	public ResourcePoolSelection<PoolKey, T> selectPool(final ResourceKey<ClusterKey, PoolKey> key, @NotNull final ClaimOptions options)
 			throws InterruptedException {
-		final AllocationContext context = startClaim(key.getClusterKey(), options);
-		if (context == null) {
+		final Claim claim = startClaim(key.getClusterKey(), options, false);
+		if (claim == null) {
 			return null;
 		}
-		final ResourcePools<PoolKey, T> cluster = findCluster(key.getClusterKey(), context);
-		final ResourcePool<PoolKey, T> selected = cluster == null ? null : cluster.findResourcePool(key.getPoolKey(), context);
-		if (!ClaimBudget.active(context)) {
+		final ResourcePool<PoolKey, T> selected = claim.cluster == null ? null
+				: claim.cluster.pools.findResourcePool(key.getPoolKey(), claim.context);
+		if (!ClaimBudget.active(claim.context)) {
 			return null;
 		}
 		if (selected == null) {
 			throw new IllegalStateException("Register this pool before selecting it");
 		}
-		return new ResourcePoolSelection<>(selected, getClusterConfig(key.getClusterKey()).getClaimTimeout());
+		return new ResourcePoolSelection<>(selected, claim.cluster.config.getClaimTimeout());
+	}
+
+	/**
+	 * Choose a pool for work you can defer if every destination is busy. For example, a renderer can keep using
+	 * its current worker while the faster cluster is full. Selection leaves every place available to other callers.
+	 * Use {@link ResourcePoolSelection#tryClaim(ClaimOptions)} to handle a competing borrower after selection.
+	 *
+	 * @return the strategy's choice, or empty when no member has room
+	 * @throws TimeoutException if the time for inspecting the cluster runs out
+	 * @throws InterruptedException if interrupted
+	 */
+	@NotNull
+	public Optional<ResourcePoolSelection<PoolKey, T>> trySelectPoolFromCluster(final ClusterKey key,
+			@NotNull final ClaimOptions options) throws InterruptedException, TimeoutException {
+		return trySelectPoolFromCluster(key, options, pool -> true);
+	}
+
+	/**
+	 * Choose among permitted pools with room. The predicate runs under the same lock as
+	 * {@link #selectPoolFromCluster(Object, ClaimOptions, Predicate)}. Keep it quick and side-effect free.
+	 * If nothing qualifies the strategy keeps its turn. Unknown or empty clusters still fail.
+	 *
+	 * @return the chosen registration, or empty when every member is busy or excluded
+	 * @throws TimeoutException if the selection budget expires
+	 * @throws InterruptedException if interrupted
+	 */
+	@NotNull
+	public Optional<ResourcePoolSelection<PoolKey, T>> trySelectPoolFromCluster(final ClusterKey key,
+			@NotNull final ClaimOptions options, @NotNull final Predicate<PoolKey> eligible)
+			throws InterruptedException, TimeoutException {
+		registryLock.requireIndependentChange();
+		requireNonNull(eligible, "eligible");
+		final Claim claim = startClaim(key, options, false);
+		if (claim == null) {
+			throw new TimeoutException("The budget expired before a cluster could be selected.");
+		}
+		final RegisteredCluster cluster = claim.requireCluster();
+		final List<ResourcePool<PoolKey, T>> ready = cluster.pools.selectReady(cluster.strategy(), claim.context, false, eligible);
+		if (!ClaimBudget.active(claim.context)) {
+			throw new TimeoutException("The budget expired while choosing a pool in the cluster.");
+		}
+		if (ready == null || ready.isEmpty()) {
+			return Optional.empty();
+		}
+		return Optional.of(new ResourcePoolSelection<>(ready.get(0), cluster.config.getClaimTimeout()));
 	}
 
 	/** Claims from the specified pool, registering it once if needed, using the legacy configured wait timeout. */
 	@Nullable
 	public PoolableObject<T> claimResourceFromPool(final ResourceKey<ClusterKey, PoolKey> key) throws InterruptedException {
-		final ResourcePool<PoolKey, T> pool = registeredPool(key, null);
-		return pool.claim(getClusterConfig(key.getClusterKey()).getClaimTimeout());
+		final RegisteredCluster cluster = findOrCreateCluster(key.getClusterKey());
+		return cluster.registeredPool(key, null).claim(cluster.config.getClaimTimeout());
 	}
 
 	/**
@@ -410,12 +448,12 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	@Nullable
 	public PoolableObject<T> claimResourceFromPool(final ResourceKey<ClusterKey, PoolKey> key, final ClaimOptions options)
 			throws InterruptedException {
-		final AllocationContext context = startClaim(key.getClusterKey(), options);
-		if (context == null) {
+		final Claim claim = startClaim(key.getClusterKey(), options, true);
+		if (claim == null) {
 			return null;
 		}
-		final ResourcePool<PoolKey, T> pool = registeredPool(key, context);
-		return pool == null || !ClaimBudget.active(context) ? null : pool.claim(context);
+		final ResourcePool<PoolKey, T> pool = claim.cluster.registeredPool(key, claim.context);
+		return pool == null || !ClaimBudget.active(claim.context) ? null : pool.claim(claim.context);
 	}
 
 	/** Delegates to the matching-only route with the applicable cluster's configured timeout. */
@@ -429,6 +467,7 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	@Nullable
 	public PoolableObject<T> claimMatchingResourceFromPool(@NotNull final ResourceKey<ClusterKey, PoolKey> key,
 			@NotNull final Predicate<PoolableObject<T>> predicate, @NotNull final Timeout timeout) throws InterruptedException {
+		registryLock.requireIndependentChange();
 		final ResourcePools<PoolKey, T> cluster = findCluster(key.getClusterKey());
 		return cluster == null ? null : cluster.claimMatchingResource(key.getPoolKey(), predicate, timeout);
 	}
@@ -442,17 +481,10 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	@Nullable
 	public PoolableObject<T> claimMatchingResourceFromPool(@NotNull final ResourceKey<ClusterKey, PoolKey> key,
 			@NotNull final Predicate<PoolableObject<T>> predicate, final ClaimOptions options) throws InterruptedException {
-		final AllocationContext context = startClaim(key.getClusterKey(), options);
-		if (context == null || !ClaimBudget.acquire(registryLock, context)) {
-			return null;
-		}
-		final ResourcePools<PoolKey, T> cluster;
-		try {
-			cluster = resourceClusters.get(key.getClusterKey());
-		} finally {
-			registryLock.unlock();
-		}
-		return cluster == null || !ClaimBudget.active(context) ? null : cluster.claimMatchingResource(key.getPoolKey(), predicate, context);
+		registryLock.requireIndependentChange();
+		final Claim claim = startClaim(key.getClusterKey(), options, false);
+		return claim == null || claim.cluster == null ? null
+				: claim.cluster.pools.claimMatchingResource(key.getPoolKey(), predicate, claim.context);
 	}
 
 	/** Counts live resources, including pools whose retirement is still in progress. */
@@ -474,6 +506,7 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	 * initialization and disposal. Later registrations are new work; the clusters remain reusable after shutdown.
 	 */
 	public Future<Void> shutdownPool(@Nullable final PoolKey key) {
+		registryLock.requireIndependentChange();
 		final List<Future<Void>> completions = new ArrayList<>();
 		for (final ResourcePools<PoolKey, T> cluster : clustersSnapshot()) {
 			completions.add(cluster.shutdownPool(key));
@@ -496,77 +529,122 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 	 * @return whether the cluster is now absent
 	 */
 	public boolean removeEmptyCluster(@NotNull final ClusterKey key) {
+		registryLock.requireIndependentChange();
 		registryLock.lock();
 		try {
-			final ResourcePools<PoolKey, T> cluster = resourceClusters.get(key);
-			if (cluster != null && !cluster.retireIfEmpty()) {
+			final RegisteredCluster cluster = resourceClusters.get(key);
+			if (cluster != null && !cluster.pools.retireIfEmpty()) {
 				return false;
 			}
-			resourceClusters.remove(key);
-			resourceClusterConfigs.remove(key);
+			resourceClusters.values().remove(cluster);
 			return true;
 		} finally {
 			registryLock.unlock();
 		}
 	}
 
-	private AllocationContext startClaim(final ClusterKey key, final ClaimOptions options) throws InterruptedException {
+	/** Pin membership and settings together. A replacement must never change a selection's strategy or timeout. */
+	private final class RegisteredCluster {
+		private final ClusterConfig<ClusterKey, PoolKey, T> config;
+		private final ResourcePools<PoolKey, T> pools;
+
+		private RegisteredCluster(final ClusterConfig<ClusterKey, PoolKey, T> config) {
+			this.config = config;
+			pools = new ResourcePools<>(() -> strategy().createCollectionForCycling(), selectionLock, registryLock);
+		}
+
+		@SuppressWarnings("unchecked")
+		private LoadBalancingStrategy<ResourcePool<PoolKey, T>, Collection<ResourcePool<PoolKey, T>>> strategy() {
+			return config.getLoadBalancingStrategy();
+		}
+
+		private ResourcePool<PoolKey, T> registeredPool(final ResourceKey<ClusterKey, PoolKey> key, final AllocationContext context)
+				throws InterruptedException {
+			return pools.register(key.getPoolKey(), () -> newDefaultPool(key), false, context);
+		}
+
+		private GenericObjectPool<T> newDefaultPool(final ResourceKey<ClusterKey, PoolKey> key) {
+			return newPool(key, config.getDefaultExpirationPolicy(), config.getDefaultCorePoolSize(),
+					config.getDefaultMaxPoolSize(), config.getThreadFactory());
+		}
+	}
+
+	private final class Claim {
+		private final RegisteredCluster cluster;
+		private final AllocationContext context;
+
+		private Claim(final RegisteredCluster cluster, final AllocationContext context) {
+			this.cluster = cluster;
+			this.context = context;
+		}
+
+		private RegisteredCluster requireCluster() {
+			if (cluster == null) {
+				throw new IllegalStateException("Register a pool before selecting from this cluster");
+			}
+			return cluster;
+		}
+	}
+
+	private Claim startClaim(final ClusterKey key, final ClaimOptions options, final boolean create) throws InterruptedException {
+		if (create) {
+			registryLock.requireIndependentChange();
+		}
 		final AllocationContext context = requireNonNull(options, "options").start();
 		if (!ClaimBudget.acquire(registryLock, context)) {
 			return null;
 		}
+		final Claim claim;
 		try {
-			final AllocationContext limited = ClaimBudget.applyClusterTimeout(context,
-					resourceClusterConfigs.getOrDefault(key, clusterConfig).getClaimTimeout());
-			return ClaimBudget.active(limited) ? limited : null;
+			final RegisteredCluster registered = resourceClusters.get(key);
+			final ClusterConfig<ClusterKey, PoolKey, T> config = registered == null ? clusterConfig : registered.config;
+			final AllocationContext limited = ClaimBudget.applyClusterTimeout(context, config.getClaimTimeout());
+			if (!ClaimBudget.active(limited)) {
+				return null;
+			}
+			claim = new Claim(registered == null && create ? createCluster(key, config) : registered, limited);
 		} finally {
 			registryLock.unlock();
 		}
-	}
-
-	private ResourcePool<PoolKey, T> registeredPool(final ResourceKey<ClusterKey, PoolKey> key, final AllocationContext context)
-			throws InterruptedException {
-		final ResourcePools<PoolKey, T> cluster = findOrCreateCluster(key.getClusterKey(), context);
-		if (cluster == null) {
+		if (create && !claim.cluster.pools.prepareSelection(claim.context)) {
 			return null;
 		}
-		final ClusterConfig<ClusterKey, PoolKey, T> config = getClusterConfig(key.getClusterKey());
-		return cluster.register(key.getPoolKey(), () -> newPool(key, config.getDefaultExpirationPolicy(),
-				config.getDefaultCorePoolSize(), config.getDefaultMaxPoolSize()), false, context);
+		return claim;
 	}
 
 	private GenericObjectPool<T> newPool(final ResourceKey<ClusterKey, PoolKey> key, final ExpirationPolicy<T> expiration,
-			final int coreSize, final int maxSize) {
-		return new GenericObjectPool<>(PoolConfig.<T>builder().corePoolsize(coreSize).maxPoolsize(maxSize)
-				.expirationPolicy(expiration).build(), clusterConfig.getAllocatorFactory().create(key));
+			final int coreSize, final int maxSize, @Nullable final ThreadFactory selected) {
+		final ThreadFactory workers = selected != null ? selected : clusterConfig.getThreadFactory();
+		final PoolConfig.PoolConfigBuilder<T> settings = PoolConfig.<T>builder()
+				.corePoolsize(coreSize).maxPoolsize(maxSize).expirationPolicy(expiration);
+		if (workers != null) {
+			settings.threadFactory(workers);
+		}
+		return new GenericObjectPool<>(settings.build(), clusterConfig.getAllocatorFactory().create(key));
 	}
 
-	private ResourcePools<PoolKey, T> findOrCreateCluster(final ClusterKey key, final AllocationContext context)
-			throws InterruptedException {
-		if (!ClaimBudget.acquire(registryLock, context)) {
-			return null;
-		}
-		final ResourcePools<PoolKey, T> cluster;
+	private RegisteredCluster findOrCreateCluster(final ClusterKey key) throws InterruptedException {
+		registryLock.requireIndependentChange();
+		final RegisteredCluster cluster;
+		registryLock.lock();
 		try {
-			if (!ClaimBudget.active(context)) {
-				return null;
-			}
-			cluster = resourceClusters.containsKey(key) ? resourceClusters.get(key) : createCluster(key);
+			final RegisteredCluster present = resourceClusters.get(key);
+			cluster = present != null ? present : createCluster(key, clusterConfig);
 		} finally {
 			registryLock.unlock();
 		}
-		return cluster.prepareSelection(context) ? cluster : null;
+		cluster.pools.prepareSelection(null);
+		return cluster;
 	}
 
 	/** Caller holds registryLock. The strategy factory itself runs later under its separate serialization gate. */
-	private ResourcePools<PoolKey, T> createCluster(final ClusterKey key) {
-		final ResourcePools<PoolKey, T> cluster = new ResourcePools<>(
-				() -> getLoadBalancingStrategy(key).createCollectionForCycling(), selectionLock);
+	private RegisteredCluster createCluster(final ClusterKey key, final ClusterConfig<ClusterKey, PoolKey, T> config) {
+		final RegisteredCluster cluster = new RegisteredCluster(config);
 		resourceClusters.put(key, cluster);
 		return cluster;
 	}
 
-	private ResourcePools<PoolKey, T> findCluster(final ClusterKey key) {
+	private RegisteredCluster lookup(final ClusterKey key) {
 		registryLock.lock();
 		try {
 			return resourceClusters.get(key);
@@ -575,21 +653,19 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 		}
 	}
 
-	private ResourcePools<PoolKey, T> findCluster(final ClusterKey key, final AllocationContext context) throws InterruptedException {
-		if (!ClaimBudget.acquire(registryLock, context)) {
-			return null;
-		}
-		try {
-			return resourceClusters.get(key);
-		} finally {
-			registryLock.unlock();
-		}
+	private ResourcePools<PoolKey, T> findCluster(final ClusterKey key) {
+		final RegisteredCluster registered = lookup(key);
+		return registered == null ? null : registered.pools;
 	}
 
 	private List<ResourcePools<PoolKey, T>> clustersSnapshot() {
+		final List<ResourcePools<PoolKey, T>> clusters = new ArrayList<>();
 		registryLock.lock();
 		try {
-			return new ArrayList<>(resourceClusters.values());
+			for (final RegisteredCluster cluster : resourceClusters.values()) {
+				clusters.add(cluster.pools);
+			}
+			return clusters;
 		} finally {
 			registryLock.unlock();
 		}
@@ -602,10 +678,5 @@ public class ResourceClusters<ClusterKey, PoolKey, T> {
 			Thread.currentThread().interrupt();
 			throw new IllegalStateException("Cluster registration interrupted", interrupted);
 		}
-	}
-
-	@SuppressWarnings("unchecked")
-	private LoadBalancingStrategy<ResourcePool<PoolKey, T>, Collection<ResourcePool<PoolKey, T>>> getLoadBalancingStrategy(final ClusterKey key) {
-		return getClusterConfig(key).getLoadBalancingStrategy();
 	}
 }

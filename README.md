@@ -1,6 +1,6 @@
 [![APACHE v2 License](https://img.shields.io/badge/license-apachev2-blue.svg?style=flat)](LICENSE-2.0.txt) 
 [![Latest Release](https://img.shields.io/maven-central/v/com.github.bbottema/clustered-object-pool.svg?style=flat)](http://search.maven.org/#search%7Cgav%7C1%7Cg%3A%22com.github.bbottema%22%20AND%20a%3A%22clustered-object-pool%22) 
-[![Javadocs](https://img.shields.io/badge/javadoc-5.1.0-brightgreen.svg?color=brightgreen)](https://www.javadoc.io/doc/com.github.bbottema/clustered-object-pool)
+[![Javadocs](https://img.shields.io/badge/javadoc-5.2.0-brightgreen.svg?color=brightgreen)](https://www.javadoc.io/doc/com.github.bbottema/clustered-object-pool)
 [![Codacy](https://img.shields.io/codacy/grade/7a0dc698534d4c9eb459709f7c3fbfe5.svg?style=flat)](https://www.codacy.com/app/b-bottema/clustered-object-pool)
 
 # clustered-object-pool
@@ -16,7 +16,7 @@ Maven Dependency Setup
 <dependency>
 	<groupId>com.github.bbottema</groupId>
 	<artifactId>clustered-object-pool</artifactId>
-	<version>5.1.0</version>
+	<version>5.2.0</version>
 </dependency>
 ```
 
@@ -24,6 +24,15 @@ For JPMS applications, the published JAR declares the stable automatic module na
 `org.bbottema.clusteredobjectpool`.
 
 ## Release Notes
+
+5.2.0 (24 December 2026)
+
+- [#39](https://github.com/bbottema/clustered-object-pool/issues/39) adds immediate selection and borrowing, plus a way to wait at a selected registration without taking a resource.
+
+- Choose how each pool creates its maintenance workers with `ClusterConfig.builder().threadFactory(...)`.
+- Retirement follows physical disposal through late initialization and cancellation of an individual shutdown view.
+- Uses [Generic Object Pool 2.9.0](https://github.com/bbottema/generic-object-pool/releases/tag/2.9.0). Both retain Java 8 support.
+
 
 5.1.0 (14 December 2026)
 
@@ -137,6 +146,43 @@ clusters.registerResourcePool(new ResourceClusterAndPoolKey<>(keyCluster2, Sessi
 ```
 
 Pools registered for `keyCluster2` now use the cluster-specific defaults. Other clusters still use the global defaults from the `ResourceClusters` constructor unless they are registered with their own config.
+
+#### Choosing the maintenance threads
+
+If your service needs a particular context class loader or recognizable worker names, supply a
+`ThreadFactory` when you build the registry or configure a cluster. The pool asks for two fresh,
+unstarted threads when a registration is initialized. This also applies when the first claim
+creates the pool. A cluster with no factory uses the registry's factory and ultimately the
+default from Generic Object Pool.
+
+```java
+ThreadFactory defaults = Executors.defaultThreadFactory();
+ClusterConfig<UUID, Session, Transport> config = ClusterConfig.<UUID, Session, Transport>builder()
+    .allocatorFactory(allocatorFactory)
+    .defaultMaxPoolSize(4)
+    .defaultExpirationPolicy(resource -> false)
+    .threadFactory(task -> {
+        Thread worker = defaults.newThread(task);
+        worker.setName("mail-pool-" + worker.getName());
+        return worker;
+    })
+    .build();
+```
+
+One worker maintains the configured core size. The other expires and disposes resources.
+Calls to borrow a resource still prepare it on the requesting thread.
+An allocator or thread factory that tries to borrow from the very pool it is creating gets
+an `IllegalStateException`. Finish creating the pool first. Other callers can still wait for it.
+
+If a caller cancels after registering a key but before creating the pool, a later caller can
+finish creating it. Returning a resource wakes selectors whichever caller created the pool.
+If creation fails, you can register the key again.
+
+Keep cluster and pool keys stable. During a lookup, a key's `hashCode()` or `equals()` may inspect the
+registry. Looking up an existing pool by its address is safe. Registering, removing, selecting through the
+load balancer, claiming or shutting down from a key callback on that same registry throws
+`IllegalStateException` before it changes membership. This keeps a pool from disappearing while its
+workers are starting. Independent registries are unaffected.
 
 #### Optional cancellation and an acquisition budget
 
@@ -350,11 +396,13 @@ to do. See [#35](https://github.com/bbottema/clustered-object-pool/issues/35) an
 ## Shutting down
 
 ```java
-Future<?> shutdownFuture = clusters.shutDown();
-Future<?> shutdownFuture = clusters.shutDown(PoolKey);
-
-shutdownFuture.get(); // blocks until all relevant pools have shut down
+Future<Void> one = clusters.shutdownPool(poolKey);
+Future<?> all = clusters.shutDown();
+all.get(); // includes the pool already retiring
 ```
+
+Return outstanding resources before waiting. A shutdown view includes unfinished initialization
+and disposal. Cancelling one view leaves the other callers and the retirement bookkeeping intact.
 
 Shutdown keeps empty clusters and their settings available for reuse. If your application creates many short-lived
 clusters, explicitly forget an unused cluster after its pools have finished shutting down:
@@ -407,6 +455,42 @@ The pool does not perform or manage your intervening work. If you are ready to b
 Selection and acquisition each start a timeout budget capped by any positive cluster timeout. Time spent between them is application
 work. Supply the remaining application deadline when claiming if both operations must share one total deadline.
 The combined claim can reconsider another pool if capacity disappears between selection and acquisition. See [#29](https://github.com/bbottema/clustered-object-pool/issues/29).
+
+## Keep a job moving when its preferred cluster is busy
+
+Imagine a renderer that already has a worker. Between frames it can move to a faster cluster.
+Waiting for another renderer to finish while holding a worker can leave both jobs stuck.
+Try the faster cluster once and keep working on the current worker if it has no room.
+
+```java
+ClaimOptions budget = ClaimOptions.withTimeout(2, SECONDS);
+Optional<ResourcePoolSelection<String, Renderer>> choice = clusters.trySelectPoolFromCluster("fast", budget);
+if (choice.isPresent()) {
+    ResourcePoolSelection<String, Renderer> selected = choice.get();
+    Optional<PoolableObject<Renderer>> worker = selected.tryClaim(budget);
+    if (worker.isPresent()) {
+        PoolableObject<Renderer> lease = worker.get();
+        try {
+            lease.getAllocatedObject().render(frame);
+        } finally {
+            lease.release();
+        }
+        return;
+    }
+}
+currentWorker.render(frame);
+```
+
+The cluster uses its existing strategy among members with room. You can pass a predicate as the third
+argument to restrict the choice. An empty selection means every member was busy or excluded.
+A selection leaves the place open, so the claim can also be empty. Neither step waits for another borrower.
+Each has its own budget. Checking the cluster, opening a worker and validating an idle worker still take
+time. Expiry throws `java.util.concurrent.TimeoutException`. Cancellation and setup errors propagate.
+
+If you need to stay with one destination, `selected.awaitCapacity(remaining)` waits for room there
+without taking a worker. For example, release an external permit, wait for room, then reacquire the permit
+before trying again. A true result promises no priority. Pass the time left in your job to each step.
+Replacing the pool under the same name leaves the original selection retired.
 
 ## Considering another destination
 

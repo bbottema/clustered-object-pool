@@ -12,6 +12,9 @@ import org.bbottema.genericobjectpool.ExpirationPolicy;
 import org.bbottema.genericobjectpool.util.ForeverTimeout;
 import org.bbottema.genericobjectpool.util.Timeout;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.concurrent.ThreadFactory;
 
 /**
  * @param <ClusterKey> See {@link ResourceClusters}.
@@ -28,6 +31,14 @@ public class ClusterConfig<ClusterKey, PoolKey, T> {
      * Produces allocators for when generic-object-pool expands an object pool. For example to obtain a new {@code Transport} connection for {@code PoolKey} Session.
      */
     @NotNull private final AllocatorFactory<ClusterKey, PoolKey, T> allocatorFactory;
+    /**
+     * Supply a factory to name the maintenance threads or choose their context class loader.
+     * Each new pool asks for two fresh, unstarted threads during initialization. A cluster with
+     * no factory uses the registry's factory, falling back to the generic pool's default.
+     * The pool is still being built during this call. A recursive claim on that same registration
+     * throws {@link IllegalStateException}.
+     */
+    @Nullable private final ThreadFactory threadFactory;
     /**
      * Default expiration policy (generic-object-pool parameter) to use if a specific one is not provided when registering a new resource pool.
      */

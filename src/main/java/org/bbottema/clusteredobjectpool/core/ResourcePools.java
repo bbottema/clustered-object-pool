@@ -30,7 +30,7 @@ import java.util.function.Supplier;
 
 /** Registry bookkeeping stays independent of serialized load-balancing callbacks and per-pool initialization. */
 final class ResourcePools<PoolKey, T> {
-	private final Lock registryLock = new ReentrantLock();
+	final RegistryLock registryLock;
 	private final Lock selectionLock;
 	private final Supplier<Collection<ResourcePool<PoolKey, T>>> collectionFactory;
 	private volatile Collection<ResourcePool<PoolKey, T>> clusterCollection;
@@ -38,7 +38,7 @@ final class ResourcePools<PoolKey, T> {
 	private final Map<ResourcePool<PoolKey, T>, Future<Void>> poolsShuttingDown = new ConcurrentHashMap<>();
 	private boolean retired;
 	private final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
-	private final SelectionChanges changes = new SelectionChanges();
+	final SelectionChanges changes = new SelectionChanges();
 
 	CapacitySubscription subscribe(final Runnable listener) {
 		final Runnable registration = listener::run;
@@ -46,13 +46,16 @@ final class ResourcePools<PoolKey, T> {
 		return () -> listeners.remove(registration);
 	}
 
-	private void signalChange() {
+	void signalChange() {
 		changes.run();
 		for (final Runnable listener : listeners) {
 			try {
 				listener.run();
-			} catch (RuntimeException failure) {
-				org.slf4j.LoggerFactory.getLogger(ResourcePools.class).warn("A cluster capacity listener failed", failure);
+			} catch (ThreadDeath | VirtualMachineError fatal) {
+				throw fatal;
+			} catch (Throwable failure) {
+				// A listener cannot take over the retiring caller's duty to start pool cleanup.
+				org.slf4j.LoggerFactory.getLogger(ResourcePools.class).warn("A cluster capacity listener failed ({})", failure.getClass().getName());
 			}
 		}
 	}
@@ -65,7 +68,7 @@ final class ResourcePools<PoolKey, T> {
 	 * An application may retain the signal after retiring its cluster or run it under its own lock.
 	 * Keep the signal independent of pools, configuration and application callbacks.
 	 */
-	private static final class SelectionChanges implements Runnable {
+	static final class SelectionChanges implements Runnable {
 		private final AtomicLong revision = new AtomicLong();
 		private final CopyOnWriteArrayList<CountDownLatch> waiters = new CopyOnWriteArrayList<>();
 
@@ -110,14 +113,15 @@ final class ResourcePools<PoolKey, T> {
 	}
 
 	ResourcePools(final Collection<ResourcePool<PoolKey, T>> collection) {
-		this(() -> collection, new ReentrantLock());
+		this(() -> collection, new ReentrantLock(), new RegistryLock());
 		clusterCollection = collection;
 		for (final ResourcePool<PoolKey, T> pool : collection) {
 			pools.put(pool.getPoolKey(), pool);
 		}
 	}
 
-	ResourcePools(final Supplier<Collection<ResourcePool<PoolKey, T>>> collectionFactory, final Lock selectionLock) {
+	ResourcePools(final Supplier<Collection<ResourcePool<PoolKey, T>>> collectionFactory, final Lock selectionLock, final RegistryLock registryLock) {
+		this.registryLock = registryLock;
 		this.collectionFactory = collectionFactory;
 		this.selectionLock = selectionLock;
 	}
@@ -183,14 +187,18 @@ final class ResourcePools<PoolKey, T> {
 		return context.isCapacityWaitAllowed() && changes.awaitChange(revision, context);
 	}
 
-	private List<ResourcePool<PoolKey, T>> selectReady(
+	List<ResourcePool<PoolKey, T>> selectReady(
 			final LoadBalancingStrategy<ResourcePool<PoolKey, T>, Collection<ResourcePool<PoolKey, T>>> strategy,
 			final AllocationContext context, final boolean includeAlternatives, final Predicate<PoolKey> eligible) throws InterruptedException {
 		if (!prepareSelection(context) || !ClaimBudget.acquire(selectionLock, context)) {
 			return null;
 		}
 		try {
-			reconcileSelection();
+			final List<ResourcePool<PoolKey, T>> registered = snapshot(context);
+			if (registered == null || !ClaimBudget.active(context)) {
+				return null;
+			}
+			reconcileSelection(registered);
 			if (clusterCollection.isEmpty()) {
 				throw new IllegalStateException("Cluster contains no pools to draw from");
 			}
@@ -244,8 +252,7 @@ final class ResourcePools<PoolKey, T> {
 		return next;
 	}
 
-	private void reconcileSelection() {
-		final List<ResourcePool<PoolKey, T>> registered = snapshot();
+	private void reconcileSelection(final List<ResourcePool<PoolKey, T>> registered) {
 		clusterCollection.removeIf(pool -> !registered.contains(pool));
 		for (final ResourcePool<PoolKey, T> pool : registered) {
 			if (!clusterCollection.contains(pool)) {
@@ -319,6 +326,7 @@ final class ResourcePools<PoolKey, T> {
 
 	ResourcePool<PoolKey, T> register(final PoolKey key, final Supplier<GenericObjectPool<T>> factory,
 			final boolean failIfExists, final AllocationContext context) throws InterruptedException {
+		registryLock.requireIndependentChange();
 		if (!ClaimBudget.acquire(registryLock, context)) {
 			return null;
 		}
@@ -336,75 +344,91 @@ final class ResourcePools<PoolKey, T> {
 				throw new IllegalArgumentException("Pool already exists for " + key);
 			}
 			added = existing == null;
-			registration = added ? new ResourcePool<>(key, factory) : existing;
-			pools.put(key, registration);
+			registration = added ? new ResourcePool<>(key, factory, this) : existing;
+			if (added) {
+				pools.put(key, registration);
+			}
 		} finally {
 			registryLock.unlock();
 		}
 		try {
 			registration.initialize(context);
-			registration.observeCapacity(this::signalChange);
 			return registration;
 		} finally {
-			if (registration.isRetired()) {
-				registryLock.lock();
-				try {
-					pools.remove(key, registration);
-				} finally {
-					registryLock.unlock();
-				}
-			}
-			if (added || registration.isRetired()) {
+			if (added && !registration.isRetired()) {
 				signalChange();
 			}
 		}
 	}
 
+	void removeFailedRegistration(final ResourcePool<PoolKey, T> registration) {
+		final boolean removed;
+		registryLock.lock();
+		try {
+			// Remove by identity. This also avoids invoking a key again while unwinding a factory failure.
+			removed = pools.values().remove(registration);
+		} finally {
+			registryLock.unlock();
+		}
+		if (removed) {
+			signalChange();
+		}
+	}
+
 	Future<Void> shutdownPool(final PoolKey key) {
+		registryLock.requireIndependentChange();
 		final List<Future<Void>> completions = new ArrayList<>();
-		final List<ResourcePool<PoolKey, T>> retired = new ArrayList<>();
+		final List<ResourcePool<PoolKey, T>> retiring = new ArrayList<>();
+		final List<ResourcePool<PoolKey, T>> newlyRetired = new ArrayList<>();
 		registryLock.lock();
 		try {
 			for (final Map.Entry<ResourcePool<PoolKey, T>, Future<Void>> entry : poolsShuttingDown.entrySet()) {
 				if (key == null || entry.getKey().getPoolKey().equals(key)) {
+					retiring.add(entry.getKey());
 					completions.add(entry.getValue());
 				}
 			}
-			pools.entrySet().removeIf(entry -> {
-				if (key != null && !entry.getKey().equals(key)) {
-					return false;
+			for (final ResourcePool<PoolKey, T> pool : pools.values()) {
+				if (key == null || pool.getPoolKey().equals(key)) {
+					newlyRetired.add(pool);
 				}
-				final Future<Void> completion = entry.getValue().markRetired();
-				poolsShuttingDown.put(entry.getValue(), completion);
+			}
+			for (final ResourcePool<PoolKey, T> pool : newlyRetired) {
+				final Future<Void> completion = pool.markRetired();
+				poolsShuttingDown.put(pool, completion);
 				completions.add(completion);
-				retired.add(entry.getValue());
-				return true;
-			});
+				retiring.add(pool);
+			}
+			pools.values().removeIf(ResourcePool::isRetired);
 		} finally {
 			registryLock.unlock();
 		}
-		if (!retired.isEmpty()) {
+		if (!newlyRetired.isEmpty()) {
 			signalChange();
 		}
 		// Generic shutdown may wait for its own bookkeeping; never hold the cluster registry across that boundary.
-		for (final ResourcePool<PoolKey, T> pool : retired) {
+		for (final ResourcePool<PoolKey, T> pool : newlyRetired) {
 			pool.clearPool();
 		}
-		return CompositeFuturesAsFutureTask.ofFutures(completions, () -> {
-			for (final ResourcePool<PoolKey, T> pool : retired) {
-				poolsShuttingDown.remove(pool);
-			}
-			// Do not wait behind a caller's load-balancer callback just to forget retired collection entries.
-			if (selectionLock.tryLock()) {
-				try {
-					if (clusterCollection != null) {
-						reconcileSelection();
-					}
-				} finally {
-					selectionLock.unlock();
+		return CompositeFuturesAsFutureTask.ofFutures(completions, () -> forgetRetiredPools(retiring));
+	}
+
+	private void forgetRetiredPools(final List<ResourcePool<PoolKey, T>> retiring) {
+		// Every waiter can finish this bookkeeping, even when the first caller cancelled its view.
+		for (final ResourcePool<PoolKey, T> pool : retiring) {
+			poolsShuttingDown.remove(pool);
+		}
+		// A previous shutdown may have raced a strategy callback. Even an empty repeat can now
+		// forget retired identities without waiting for the registry or touching a replacement.
+		if (selectionLock.tryLock()) {
+			try {
+				if (clusterCollection != null) {
+					clusterCollection.removeIf(ResourcePool::isRetired);
 				}
+			} finally {
+				selectionLock.unlock();
 			}
-		});
+		}
 	}
 
 	int trackedShuttingDownPoolCount() {
@@ -430,6 +454,7 @@ final class ResourcePools<PoolKey, T> {
 	}
 
 	void add(final ResourcePool<PoolKey, T> pool) {
+		registryLock.requireIndependentChange();
 		registryLock.lock();
 		try {
 			pools.put(pool.getPoolKey(), pool);
@@ -481,6 +506,17 @@ final class ResourcePools<PoolKey, T> {
 		}
 		try {
 			return pools.get(key);
+		} finally {
+			registryLock.unlock();
+		}
+	}
+
+	private List<ResourcePool<PoolKey, T>> snapshot(final AllocationContext context) throws InterruptedException {
+		if (!ClaimBudget.acquire(registryLock, context)) {
+			return null;
+		}
+		try {
+			return new ArrayList<>(pools.values());
 		} finally {
 			registryLock.unlock();
 		}

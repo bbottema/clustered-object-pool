@@ -126,6 +126,91 @@ class ControlledClusterClaimTest {
 		assertThat(claim(clusters, route, ClaimOptions.withoutTimeout())).isSameAs(held);
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = {"cancel", "interrupt", "timeout"})
+	@SuppressWarnings("unchecked")
+	void selectionCanStopWhileAnotherPublisherHoldsTheMemberRegistry(final String mode) throws Exception {
+		final ResourcePools<String, Integer> pools = new ResourcePools<>(new ArrayList<>());
+		final Field field = ResourcePools.class.getDeclaredField("registryLock");
+		field.setAccessible(true);
+		final ReentrantLock registry = (ReentrantLock) field.get(pools);
+		final ClaimControl stop = new ClaimControl();
+		final AtomicReference<Thread> caller = new AtomicReference<>();
+		registry.lock();
+		try {
+			final Future<?> selection = workers.submit(() -> {
+				caller.set(Thread.currentThread());
+				final ClaimOptions budget = "timeout".equals(mode) ? ClaimOptions.withTimeout(350, MILLISECONDS) : options(stop);
+				return pools.cycle(defaultConfig().getLoadBalancingStrategy(), budget.start());
+			});
+			await("selector waiting for a membership snapshot", registry::hasQueuedThreads);
+			if ("timeout".equals(mode)) {
+				assertThat(selection.get(2, SECONDS)).isNull();
+			} else if ("cancel".equals(mode)) {
+				stop.requestCancellation();
+				assertThatThrownBy(() -> selection.get(2, SECONDS)).hasCauseInstanceOf(CancellationException.class);
+			} else {
+				caller.get().interrupt();
+				assertThatThrownBy(() -> selection.get(2, SECONDS)).hasCauseInstanceOf(InterruptedException.class);
+			}
+		} finally {
+			registry.unlock();
+		}
+	}
+
+	@Test
+	void aChosenPoolKeepsItsSettingsWithoutAnotherUncontrolledRegistryWait() throws Exception {
+		final ResourceClusters<String, String, Integer> clusters = clusters(defaultConfig());
+		clusters.registerResourcePool(key("cluster", "pool"));
+		final Field field = ResourceClusters.class.getDeclaredField("registryLock");
+		field.setAccessible(true);
+		final ReentrantLock registry = (ReentrantLock) field.get(clusters);
+		final CountDownLatch choosing = new CountDownLatch(1);
+		final CountDownLatch proceed = new CountDownLatch(1);
+		final Future<?> selected = workers.submit(() -> clusters.selectPoolCandidates("cluster", ClaimOptions.withoutTimeout(), name -> {
+			choosing.countDown();
+			awaitLatch(proceed);
+			return true;
+		}));
+		awaitLatch(choosing);
+		registry.lock();
+		try {
+			proceed.countDown();
+			assertThat(selected.get(2, SECONDS)).isNotNull();
+		} finally {
+			registry.unlock();
+		}
+	}
+
+	@Test
+	void repeatShutdownDropsARegistrationThatRetiredDuringSelection() throws Exception {
+		final CountDownLatch cycling = new CountDownLatch(1);
+		final CountDownLatch resume = new CountDownLatch(1);
+		final AtomicReference<Queue<ResourcePool<String, Integer>>> members = new AtomicReference<>();
+		final RoundRobinLoadBalancing<ResourcePool<String, Integer>> strategy = new RoundRobinLoadBalancing<ResourcePool<String, Integer>>() {
+			@Override public ResourcePool<String, Integer> cycle(final Queue<ResourcePool<String, Integer>> choices) {
+				members.set(choices);
+				cycling.countDown();
+				awaitLatch(resume);
+				return super.cycle(choices);
+			}
+		};
+		final ResourceClusters<String, String, Integer> clusters = clusters(ClusterConfig.<String, String, Integer>builder()
+				.allocatorFactory(key -> allocator()).defaultMaxPoolSize(1).defaultExpirationPolicy(value -> false)
+				.loadBalancingStrategy(strategy).build());
+		clusters.registerResourcePool(key("cluster", "pool"));
+		final Future<ResourcePoolSelection<String, Integer>> selected = workers.submit(() -> clusters.selectPoolFromCluster("cluster"));
+		try {
+			awaitLatch(cycling);
+			clusters.shutDown().get(2, SECONDS);
+		} finally {
+			resume.countDown();
+		}
+		assertThat(result(selected).isCurrent()).isFalse();
+		clusters.shutDown().get(2, SECONDS);
+		assertThat(members.get()).isEmpty();
+	}
+
 	@Test
 	void registryLockWaitingIsCancellable() throws Exception {
 		final ResourceClusters<String, String, Integer> clusters = clusters(defaultConfig());

@@ -7,6 +7,9 @@ import org.bbottema.genericobjectpool.util.Timeout;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.Optional;
+import java.util.concurrent.TimeoutException;
+
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -42,6 +45,47 @@ public final class ResourcePoolSelection<PoolKey, T> {
 	 */
 	public boolean isCurrent() {
 		return !pool.isRetired();
+	}
+
+	/**
+	 * Try to borrow from the pool you chose, even if the cluster has rotated since then. Use this when
+	 * you can defer a job if another caller took the last place. A cold pool can still create an object.
+	 *
+	 * @return an object to release or invalidate, or empty when the selected pool is full
+	 * @throws TimeoutException if the acquisition budget expires, including preparation
+	 * @throws IllegalStateException if the selection has retired
+	 * @throws InterruptedException if interrupted
+	 */
+	@NotNull
+	public Optional<PoolableObject<T>> tryClaim(@NotNull final ClaimOptions options) throws InterruptedException, TimeoutException {
+		return tryClaimWithContext(requireNonNull(options, "options").start());
+	}
+
+	/**
+	 * Continue a timed acquisition started by an outer layer. The same rules as {@link #tryClaim(ClaimOptions)}
+	 * apply. The cluster can shorten the remaining budget and the original cancellation control stays active.
+	 *
+	 * @return the borrowed object, or empty when the pool is full
+	 * @throws TimeoutException if the acquisition budget expires
+	 * @throws InterruptedException if interrupted
+	 */
+	@NotNull
+	public Optional<PoolableObject<T>> tryClaimWithContext(@NotNull final AllocationContext context)
+			throws InterruptedException, TimeoutException {
+		return pool.tryClaim(ClaimBudget.applyClusterTimeout(requireNonNull(context, "context"), claimTimeout));
+	}
+
+	/**
+	 * Wait until this destination has room without borrowing an object. Say you also need a permit from a service.
+	 * You can give that permit back while waiting and request it again before the next {@link #tryClaim(ClaimOptions)}.
+	 * Another caller can still get there first. Each call starts a separate wait capped by the cluster's timeout.
+	 *
+	 * @return true if room was observed, false when the wait expires or a zero-wait cluster is full
+	 * @throws IllegalStateException if the selected registration retires
+	 * @throws InterruptedException if interrupted
+	 */
+	public boolean awaitCapacity(@NotNull final ClaimOptions options) throws InterruptedException {
+		return pool.awaitCapacity(ClaimBudget.applyClusterTimeout(requireNonNull(options, "options").start(), claimTimeout));
 	}
 
 	/** Returns the original key, without initializing the pool or allocating a resource. */
